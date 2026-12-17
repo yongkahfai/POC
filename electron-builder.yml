@@ -1,0 +1,39 @@
+appId: com.corepulse.smartperformance
+productName: CorePulse Smart Performance
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CorePulse Smart Performance
+portable:
+  artifactName: CorePulse-Smart-Performance-Portable.exe
+appx:
+  applicationId: CorePulseSmartPerformance
+  displayName: CorePulse Smart Performance
+  backgroundColor: "#141416"
+  # Replace the three values below with the exact strings from Microsoft Partner Center
+  # (Product management -> Product identity) before uploading to Microsoft Store:
+  identityName: CorePulse.SmartPerformance
+  publisher: CN=REPLACE-WITH-YOUR-PARTNER-CENTER-PUBLISHER-ID
+  publisherDisplayName: CorePulse Software
+  languages:
+    - en-US
+  showNameOnTiles: false
