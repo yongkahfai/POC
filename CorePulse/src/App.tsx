@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowDownToLine, Info, Loader2, Menu, ShieldAlert } from 'lucide-react';
 import { BatteryWorkspace } from './components/BatteryWorkspace';
+import { HelpWorkspace } from './components/HelpWorkspace';
 import { LiveMonitorWorkspace } from './components/LiveMonitorWorkspace';
 import {
   AboutModal,
@@ -40,6 +41,10 @@ const SECTION_TITLE: Record<WorkspaceSection, { title: string; subtitle: string 
   monitor: {
     title: 'Live Resource Monitor',
     subtitle: 'Real-time CPU, RAM, physical disk I/O, network, and process controls',
+  },
+  help: {
+    title: 'Help & Feature Guide',
+    subtitle: 'How every CorePulse tool works on Windows, what it touches, and how to undo changes',
   },
 };
 
@@ -248,6 +253,10 @@ export default function App() {
               onToggleMonitorPaused={() => store.setMonitorPaused((p) => !p)}
               onEndProcess={store.requestEndProcess}
             />
+          )}
+
+          {store.activeSection === 'help' && (
+            <HelpWorkspace onSelectSection={store.setActiveSection} />
           )}
         </main>
       </div>

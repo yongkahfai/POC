@@ -6,7 +6,8 @@ export type WorkspaceSection =
   | 'battery'
   | 'storage'
   | 'startup'
-  | 'monitor';
+  | 'monitor'
+  | 'help';
 
 export type CategoryId = 'performance' | 'internet' | 'protection';
 

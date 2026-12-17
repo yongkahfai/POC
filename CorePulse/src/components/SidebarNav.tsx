@@ -3,6 +3,7 @@ import {
   BatteryCharging,
   Clock,
   HardDrive,
+  HelpCircle,
   Info,
   RotateCcw,
   ShieldCheck,
@@ -71,6 +72,12 @@ const NAV_ITEMS: Array<{
     label: 'Live Monitor',
     subtitle: 'CPU, RAM & Processes',
     icon: Activity,
+  },
+  {
+    id: 'help',
+    label: 'Help & Guide',
+    subtitle: 'How Every Feature Works',
+    icon: HelpCircle,
   },
 ];
 
