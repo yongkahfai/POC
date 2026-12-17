@@ -14,12 +14,15 @@ const {
   computeProcessCpuPercent,
   evaluateRepairOutcome,
   evaluateDiskCleanOutcome,
+  evaluateRecycleBinResult,
   buildTaskSchedulerXml,
   parseTaskSchedulerXml,
+  resolveHeadlessPowerRequirement,
   shouldRunOnCurrentPower,
   buildStartupApprovedBytes,
   isStartupApprovedEnabled,
   isAllowedNavigationUrl,
+  verifySafeDirectoryRoot,
   verifyRealPathInsideRoot,
 } = require('./coreRules.cjs');
 
@@ -117,10 +120,7 @@ async function relaunchElevated() {
   if (!IS_WIN) {
     return { ok: false, error: 'Administrator elevation is only available on Windows.' };
   }
-  const passArgs = process.argv
-    .slice(1)
-    .filter((arg) => arg !== '--elevation-attempted');
-  passArgs.push('--elevation-attempted');
+  const passArgs = process.argv.slice(1);
 
   const res = await runPowerShell(
     `
@@ -180,7 +180,8 @@ function getCrashDumpDirs() {
 
 /**
  * Measure directory and record exact disclosed file paths (up to maxEntries).
- * Skips symlinks and verifies subdirectories stay canonically inside dirPath.
+ * Rejects symlinked/junctioned roots and ancestors BEFORE opening the directory,
+ * and skips symlinks/junctions inside the tree.
  */
 function measureDirectoryWithFiles(dirPath, maxEntries = MAX_SCAN_ENTRIES_PER_ROOT) {
   let bytes = 0;
@@ -189,7 +190,19 @@ function measureDirectoryWithFiles(dirPath, maxEntries = MAX_SCAN_ENTRIES_PER_RO
   const filePaths = [];
 
   if (!dirPath || !fs.existsSync(dirPath)) {
-    return { bytes: 0, files: 0, capHit: false, filePaths: [] };
+    return { bytes: 0, files: 0, capHit: false, filePaths: [], blockedRoot: false, blockedReason: null };
+  }
+
+  const rootCheck = verifySafeDirectoryRoot(dirPath);
+  if (!rootCheck.ok) {
+    return {
+      bytes: 0,
+      files: 0,
+      capHit: false,
+      filePaths: [],
+      blockedRoot: rootCheck.reason !== 'root-unreadable',
+      blockedReason: rootCheck.reason,
+    };
   }
 
   const stack = [dirPath];
@@ -230,7 +243,7 @@ function measureDirectoryWithFiles(dirPath, maxEntries = MAX_SCAN_ENTRIES_PER_RO
     }
   }
 
-  return { bytes, files, capHit, filePaths };
+  return { bytes, files, capHit, filePaths, blockedRoot: false, blockedReason: null };
 }
 
 function measureDirectoriesWithFiles(dirs, maxEntriesPerRoot = MAX_SCAN_ENTRIES_PER_ROOT) {
@@ -238,9 +251,14 @@ function measureDirectoriesWithFiles(dirs, maxEntriesPerRoot = MAX_SCAN_ENTRIES_
   let files = 0;
   let capHit = false;
   const filePaths = [];
+  const blockedRoots = [];
 
   for (const dir of dirs) {
     const m = measureDirectoryWithFiles(dir, maxEntriesPerRoot);
+    if (m.blockedRoot) {
+      blockedRoots.push(dir);
+      continue;
+    }
     bytes += m.bytes;
     files += m.files;
     if (m.capHit) capHit = true;
@@ -249,18 +267,21 @@ function measureDirectoriesWithFiles(dirs, maxEntriesPerRoot = MAX_SCAN_ENTRIES_
     }
   }
 
-  return { bytes, files, capHit, filePaths };
+  return { bytes, files, capHit, filePaths, blockedRoots };
 }
 
 /**
- * Item 2 fix: Delete ONLY the exact enumerated file paths from the scan snapshot,
- * verifying via realpath + intermediate-directory reparse-point checks that NO junction
- * planted after the scan can redirect deletion outside the disclosed root.
+ * Delete ONLY the exact enumerated file paths from the scan snapshot, verifying full-chain
+ * root + ancestor + intermediate-directory realpath safety before unlinking.
+ * Distinguishes already-gone files (ENOENT inside a verified safe root) from locked/skipped files,
+ * and returns remainingFiles so partial retries only re-attempt files still on disk.
  */
 function deleteEnumeratedFiles(filePaths, allowedRoots) {
   let freedBytes = 0;
   let removedFiles = 0;
+  let alreadyGoneFiles = 0;
   let skippedFiles = 0;
+  const remainingFiles = [];
   const roots = Array.isArray(allowedRoots) ? allowedRoots.filter(Boolean) : [];
   const candidateDirs = new Set();
 
@@ -268,16 +289,25 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
     if (typeof filePath !== 'string' || !filePath) continue;
 
     let matchingRoot = null;
+    let isAlreadyGone = false;
     for (const root of roots) {
       const check = verifyRealPathInsideRoot(filePath, root);
       if (check.ok) {
         matchingRoot = root;
         break;
       }
+      if (check.reason === 'already-gone') {
+        isAlreadyGone = true;
+      }
     }
 
     if (!matchingRoot) {
-      skippedFiles += 1;
+      if (isAlreadyGone) {
+        alreadyGoneFiles += 1;
+      } else {
+        skippedFiles += 1;
+        remainingFiles.push(filePath);
+      }
       continue;
     }
 
@@ -285,6 +315,7 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
       const lstat = fs.lstatSync(filePath);
       if (lstat.isSymbolicLink() || !lstat.isFile()) {
         skippedFiles += 1;
+        remainingFiles.push(filePath);
         continue;
       }
       const size = lstat.size;
@@ -292,12 +323,17 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
       freedBytes += size;
       removedFiles += 1;
       candidateDirs.add(path.dirname(filePath));
-    } catch {
-      skippedFiles += 1;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        alreadyGoneFiles += 1;
+      } else {
+        skippedFiles += 1;
+        remainingFiles.push(filePath);
+      }
     }
   }
 
-  // Best-effort removal of now-empty subdirectories strictly verified inside allowed roots
+  // Best-effort removal of now-empty subdirectories strictly verified inside safe roots
   const sortedDirs = [...candidateDirs].sort((a, b) => b.length - a.length);
   for (const dir of sortedDirs) {
     const verified = roots.some(
@@ -312,13 +348,13 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
     }
   }
 
-  return { freedBytes, removedFiles, skippedFiles };
+  return { freedBytes, removedFiles, alreadyGoneFiles, skippedFiles, remainingFiles };
 }
 
 /**
- * Item 3 fix: Atomically re-measure the live Windows Recycle Bin right before emptying,
- * execute Clear-RecycleBin -Force -ErrorAction Stop, verify remaining items === 0, and
- * return actual live emptied counts/bytes (never stale scan-time snapshot bytes).
+ * Re-measure the live Windows Recycle Bin right before emptying, unconditionally execute
+ * Clear-RecycleBin -Force -ErrorAction Stop, verify remaining items === 0, and return
+ * actual live emptied counts/bytes.
  */
 async function emptyLiveRecycleBin() {
   if (!IS_WIN) {
@@ -333,23 +369,38 @@ async function emptyLiveRecycleBin() {
       $beforeBytes = [int64]0
       foreach ($it in $beforeItems) { $beforeBytes += [int64]$it.Size }
 
-      if ($beforeCount -gt 0) {
+      $clearExecuted = $true
+      $clearSucceeded = $false
+      $clearErr = $null
+      try {
         Clear-RecycleBin -Force -ErrorAction Stop
+        $clearSucceeded = $true
+      } catch {
+        $clearSucceeded = $false
+        $clearErr = $_.Exception.Message
       }
 
-      $afterItems = @($shell.NameSpace(10).Items())
-      $afterCount = $afterItems.Count
-      $emptied = ($afterCount -eq 0)
+      $afterCount = -1
+      try {
+        $afterItems = @($shell.NameSpace(10).Items())
+        $afterCount = $afterItems.Count
+      } catch {
+        $afterCount = -1
+        if (-not $clearErr) { $clearErr = $_.Exception.Message }
+      }
 
       @{
-        emptied = $emptied
+        clearExecuted = $clearExecuted
+        clearSucceeded = $clearSucceeded
         beforeCount = $beforeCount
         beforeBytes = $beforeBytes
         afterCount = $afterCount
+        error = $clearErr
       } | ConvertTo-Json -Compress
     } catch {
       @{
-        emptied = $false
+        clearExecuted = $false
+        clearSucceeded = $false
         beforeCount = 0
         beforeBytes = 0
         afterCount = -1
@@ -369,13 +420,7 @@ async function emptyLiveRecycleBin() {
 
   try {
     const parsed = JSON.parse(res.stdout);
-    const emptied = Boolean(parsed.emptied);
-    return {
-      emptied,
-      freedBytes: emptied ? Number(parsed.beforeBytes || 0) : 0,
-      removedCount: emptied ? Number(parsed.beforeCount || 0) : 0,
-      error: emptied ? null : parsed.error || 'Windows Recycle Bin could not be fully emptied.',
-    };
+    return evaluateRecycleBinResult(parsed);
   } catch {
     return {
       emptied: false,
@@ -472,11 +517,13 @@ async function performSystemScan(scanId) {
     scanId,
     createdAt: Date.now(),
     userTempRoot: os.tmpdir(),
-    userTempFiles: [],
     crashRoots: [],
-    crashFiles: [],
     browserRoots: [],
-    browserFiles: [],
+    pending: {
+      userTempFiles: [],
+      crashFiles: [],
+      browserFiles: [],
+    },
     recycleBinBytes: 0,
     recycleBinCount: 0,
     brokenShortcuts: [],
@@ -488,7 +535,11 @@ async function performSystemScan(scanId) {
   const userTemp = measureDirectoryWithFiles(userTempDir, MAX_SCAN_ENTRIES_PER_ROOT);
   if (isScanCancelled(scanId)) return null;
 
-  snapshot.userTempFiles = userTemp.filePaths;
+  snapshot.pending.userTempFiles = userTemp.filePaths;
+  if (userTemp.blockedRoot) {
+    moduleNotes['accumulated-junk'] =
+      'Skipped user temp folder because a symbolic link or NTFS junction was detected on its path.';
+  }
   const userTempMB = formatMB(userTemp.bytes);
   if (userTemp.files > 0 && userTempMB >= 0.5) {
     findingsByModule['accumulated-junk'].push({
@@ -511,7 +562,11 @@ async function performSystemScan(scanId) {
   if (isScanCancelled(scanId)) return null;
 
   snapshot.crashRoots = crashDirs;
-  snapshot.crashFiles = crashMeasure.filePaths;
+  snapshot.pending.crashFiles = crashMeasure.filePaths;
+  if (crashMeasure.blockedRoots.length > 0 && !moduleNotes['accumulated-junk']) {
+    moduleNotes['accumulated-junk'] =
+      'Skipped a redirected system temp or crash-dump folder for safety (junction/symlink detected).';
+  }
   const crashMB = formatMB(crashMeasure.bytes);
   if (crashMeasure.files > 0 && crashMB >= 0.5) {
     findingsByModule['accumulated-junk'].push({
@@ -534,7 +589,11 @@ async function performSystemScan(scanId) {
   if (isScanCancelled(scanId)) return null;
 
   snapshot.browserRoots = browserDirs;
-  snapshot.browserFiles = browserMeasure.filePaths;
+  snapshot.pending.browserFiles = browserMeasure.filePaths;
+  if (browserMeasure.blockedRoots.length > 0) {
+    moduleNotes['browser-bottlenecks'] =
+      'Skipped a redirected browser cache folder because a symbolic link or NTFS junction was detected.';
+  }
   const browserMB = formatMB(browserMeasure.bytes);
   if (browserMeasure.files > 0 && browserMB >= 1) {
     findingsByModule['browser-bottlenecks'].push({
@@ -940,9 +999,9 @@ async function runScheduledScanHeadless() {
   const startedAt = new Date().toISOString();
   try {
     const taskState = await queryTaskSchedulerState();
-    const pluggedInOnly = taskState.schedule ? Boolean(taskState.schedule.pluggedInOnly) : false;
+    const powerPolicy = resolveHeadlessPowerRequirement(taskState);
 
-    if (IS_WIN && pluggedInOnly) {
+    if (IS_WIN && powerPolicy.requireAcPower) {
       const powerRes = await runPowerShell(
         `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus`,
         8000
@@ -956,8 +1015,12 @@ async function runScheduledScanHeadless() {
           filesInspected: 0,
           note:
             powerDecision.status === 'skipped-on-battery'
-              ? 'Skipped scheduled scan because PC was running on battery power.'
-              : 'Skipped scheduled scan because AC power status could not be verified.',
+              ? powerPolicy.scheduleReadable
+                ? 'Skipped scheduled scan because PC was running on battery power.'
+                : 'Skipped scheduled scan because schedule XML could not be verified and PC was running on battery power.'
+              : powerPolicy.scheduleReadable
+                ? 'Skipped scheduled scan because AC power status could not be verified.'
+                : 'Skipped scheduled scan because neither schedule XML nor AC power status could be verified.',
         });
         return;
       }
@@ -1181,12 +1244,14 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
   try {
     for (const id of findingIds) {
       if (id === 'win-user-temp') {
-        const res = deleteEnumeratedFiles(snapshot.userTempFiles, [snapshot.userTempRoot]);
+        const res = deleteEnumeratedFiles(snapshot.pending.userTempFiles, [snapshot.userTempRoot]);
+        snapshot.pending.userTempFiles = res.remainingFiles;
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
         const outcome = evaluateRepairOutcome('file-cleanup', {
           removedFiles: res.removedFiles,
+          alreadyGoneFiles: res.alreadyGoneFiles,
           skippedFiles: res.skippedFiles,
         });
         if (outcome.fixed) {
@@ -1198,12 +1263,14 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           }
         }
       } else if (id === 'win-crash-dumps') {
-        const res = deleteEnumeratedFiles(snapshot.crashFiles, snapshot.crashRoots);
+        const res = deleteEnumeratedFiles(snapshot.pending.crashFiles, snapshot.crashRoots);
+        snapshot.pending.crashFiles = res.remainingFiles;
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
         const outcome = evaluateRepairOutcome('file-cleanup', {
           removedFiles: res.removedFiles,
+          alreadyGoneFiles: res.alreadyGoneFiles,
           skippedFiles: res.skippedFiles,
         });
         if (outcome.fixed) {
@@ -1215,12 +1282,14 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           }
         }
       } else if (id === 'win-browser-cache') {
-        const res = deleteEnumeratedFiles(snapshot.browserFiles, snapshot.browserRoots);
+        const res = deleteEnumeratedFiles(snapshot.pending.browserFiles, snapshot.browserRoots);
+        snapshot.pending.browserFiles = res.remainingFiles;
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
         const outcome = evaluateRepairOutcome('file-cleanup', {
           removedFiles: res.removedFiles,
+          alreadyGoneFiles: res.alreadyGoneFiles,
           skippedFiles: res.skippedFiles,
         });
         if (outcome.fixed) {
@@ -1232,7 +1301,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           }
         }
       } else if (id === 'win-recycle-bin' && IS_WIN) {
-        // Item 3 fix: Re-measure live bin right before emptying and count live freed bytes
+        // Re-measure live bin right before emptying, unconditionally clear, and count live freed bytes
         const binRes = await emptyLiveRecycleBin();
         const outcome = evaluateRepairOutcome('recycle-bin', { emptySucceeded: binRes.emptied });
         if (outcome.fixed) {
@@ -1243,7 +1312,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           skippedIds.push(id);
         }
       } else if (id === 'win-broken-shortcuts') {
-        // Item 1 fix: Re-verify live fixed-drive readiness + target absence + junction-free shortcut path
+        // Re-verify live fixed-drive readiness + target absence + full-chain junction-free shortcut path
         let eligibleChecked = 0;
         let removedCount = 0;
         let noLongerBrokenCount = 0;
@@ -1264,10 +1333,10 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
 
           eligibleChecked += 1;
 
-          // Verify shortcut still sits canonically inside rootDir with no symlink/junction
+          // Verify shortcut still sits canonically inside a safe, junction-free rootDir
           const shortcutCheck = verifyRealPathInsideRoot(shortcutPath, rootDir);
           if (!shortcutCheck.ok) {
-            if (shortcutCheck.reason === 'missing-or-unreadable' && !fs.existsSync(shortcutPath)) {
+            if (shortcutCheck.reason === 'already-gone') {
               noLongerBrokenCount += 1;
             } else {
               failedDeletes += 1;
@@ -1733,6 +1802,7 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
   activeOperation = 'repairing';
   let freedBytes = 0;
   let removedFiles = 0;
+  let alreadyGoneFiles = 0;
   let skippedFiles = 0;
   let recycleEmptied = false;
   let recycleRequested = false;
@@ -1743,8 +1813,9 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
       const r = deleteEnumeratedFiles(snap.files, snap.roots);
       freedBytes += r.freedBytes;
       removedFiles += r.removedFiles;
+      alreadyGoneFiles += r.alreadyGoneFiles;
       skippedFiles += r.skippedFiles;
-      snap.files = [];
+      snap.files = r.remainingFiles;
     }
 
     if (targetId === 'f-temp-shader' || targetId === 'all') {
@@ -1752,8 +1823,9 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
       const r = deleteEnumeratedFiles(snap.files, snap.roots);
       freedBytes += r.freedBytes;
       removedFiles += r.removedFiles;
+      alreadyGoneFiles += r.alreadyGoneFiles;
       skippedFiles += r.skippedFiles;
-      snap.files = [];
+      snap.files = r.remainingFiles;
     }
 
     if ((targetId === 'f-temp-recycle' || targetId === 'all') && IS_WIN) {
@@ -1769,6 +1841,7 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
 
     const outcome = evaluateDiskCleanOutcome(targetId, {
       removedFiles,
+      alreadyGoneFiles,
       skippedFiles,
       recycleRequested,
       recycleEmptied,
@@ -1996,6 +2069,7 @@ ipcMain.handle('corepulse:set-schedule', async (_event, schedule) => {
     return { ok: true, removed: true };
   }
 
+  isRunningAsAdmin = await checkIsWindowsAdmin();
   const xml = buildTaskSchedulerXml(schedule, process.execPath, {
     runHighest: isRunningAsAdmin,
   });
@@ -2183,6 +2257,7 @@ ipcMain.handle('corepulse:scan-large-files', async (_event, minSizeMB = 50) => {
   let scannedCount = 0;
 
   for (const root of scanRoots) {
+    if (!verifySafeDirectoryRoot(root.dir).ok) continue;
     const stack = [{ dir: root.dir, depth: 0 }];
     while (stack.length > 0 && scannedCount < maxFilesScanned) {
       const current = stack.pop();
@@ -2273,34 +2348,36 @@ ipcMain.handle('corepulse:show-in-folder', async (_event, filePath) => {
 });
 
 // ============================================================================
-// App Lifecycle (Headless --scheduled-scan + Interactive UAC Elevation Gate)
+// App Lifecycle (Headless --scheduled-scan + Instant Window Startup)
 // ============================================================================
 
 const isScheduledScanRun = process.argv.includes('--scheduled-scan');
-const elevationAlreadyAttempted = process.argv.includes('--elevation-attempted');
 
 app.whenReady().then(async () => {
-  if (IS_WIN) {
-    isRunningAsAdmin = await checkIsWindowsAdmin();
-  }
-
   if (isScheduledScanRun) {
+    if (IS_WIN) {
+      isRunningAsAdmin = await checkIsWindowsAdmin();
+    }
     await runScheduledScanHeadless();
     app.quit();
     return;
   }
 
-  // Interactive Windows launch: request Administrator elevation once if started non-elevated
-  if (IS_WIN && !isRunningAsAdmin && !elevationAlreadyAttempted) {
-    const elevatedLaunch = await relaunchElevated();
-    if (elevatedLaunch.ok) {
-      app.quit();
-      return;
-    }
-    // User declined UAC or elevation unavailable -> continue with Standard User fallback banner
+  // Standalone EXE builds elevate at launch via requireAdministrator manifest.
+  // asInvoker launches (Microsoft Store MSIX & dev) open the window immediately and
+  // show the in-app Standard User banner with on-demand "Restart as Administrator".
+  createWindow();
+
+  if (IS_WIN) {
+    checkIsWindowsAdmin()
+      .then((admin) => {
+        isRunningAsAdmin = admin;
+      })
+      .catch(() => {
+        isRunningAsAdmin = false;
+      });
   }
 
-  createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

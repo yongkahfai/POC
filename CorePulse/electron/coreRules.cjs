@@ -255,9 +255,13 @@ function evaluateRepairOutcome(kind, metrics = {}) {
   switch (kind) {
     case 'file-cleanup': {
       const removedFiles = Number(metrics.removedFiles || 0);
+      const alreadyGoneFiles = Number(metrics.alreadyGoneFiles || 0);
       const skippedFiles = Number(metrics.skippedFiles || 0);
       if (removedFiles > 0 && skippedFiles === 0) {
         return { fixed: true, partial: false, reason: 'cleaned' };
+      }
+      if (removedFiles === 0 && alreadyGoneFiles > 0 && skippedFiles === 0) {
+        return { fixed: true, partial: false, reason: 'already-cleaned' };
       }
       if (removedFiles > 0 && skippedFiles > 0) {
         return { fixed: false, partial: true, reason: 'partially-cleaned' };
@@ -326,6 +330,7 @@ function evaluateRepairOutcome(kind, metrics = {}) {
  */
 function evaluateDiskCleanOutcome(targetId, metrics = {}) {
   const removedFiles = Number(metrics.removedFiles || 0);
+  const alreadyGoneFiles = Number(metrics.alreadyGoneFiles || 0);
   const skippedFiles = Number(metrics.skippedFiles || 0);
   const recycleRequested = Boolean(metrics.recycleRequested);
   const recycleEmptied = Boolean(metrics.recycleEmptied);
@@ -347,14 +352,14 @@ function evaluateDiskCleanOutcome(targetId, metrics = {}) {
             : 'Could not empty Windows Recycle Bin and no temporary files were removed.',
       };
     }
-    if (skippedFiles > 0 && (removedFiles > 0 || recycleEmptied)) {
+    if (skippedFiles > 0) {
       return {
         ok: false,
-        partial: true,
+        partial: removedFiles > 0 || recycleEmptied,
         error: `Partially cleaned: ${removedFiles} items removed, ${skippedFiles} locked or skipped.`,
       };
     }
-    if (removedFiles === 0 && !(recycleRequested && recycleEmptied)) {
+    if (removedFiles === 0 && alreadyGoneFiles === 0 && !(recycleRequested && recycleEmptied)) {
       return {
         ok: false,
         partial: false,
@@ -365,7 +370,7 @@ function evaluateDiskCleanOutcome(targetId, metrics = {}) {
   }
 
   // Single folder target (f-temp-win, f-temp-shader)
-  if (removedFiles > 0 && skippedFiles === 0) {
+  if ((removedFiles > 0 || alreadyGoneFiles > 0) && skippedFiles === 0) {
     return { ok: true, partial: false, error: null };
   }
   if (removedFiles > 0 && skippedFiles > 0) {
@@ -379,6 +384,34 @@ function evaluateDiskCleanOutcome(targetId, metrics = {}) {
     ok: false,
     partial: false,
     error: 'No enumerated files could be deleted (files may be locked by running apps or already cleaned).',
+  };
+}
+
+/**
+ * Evaluate live Windows Recycle Bin clear output.
+ * Requires Clear-RecycleBin to have actually executed and succeeded AND afterCount === 0.
+ */
+function evaluateRecycleBinResult(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    return {
+      emptied: false,
+      freedBytes: 0,
+      removedCount: 0,
+      error: 'Unreadable response while emptying Windows Recycle Bin.',
+    };
+  }
+  const clearExecuted = Boolean(parsed.clearExecuted);
+  const clearSucceeded = Boolean(parsed.clearSucceeded);
+  const afterCount = Number(parsed.afterCount);
+  const emptied =
+    clearExecuted && clearSucceeded && Number.isFinite(afterCount) && afterCount === 0;
+  return {
+    emptied,
+    freedBytes: emptied ? Math.max(0, Number(parsed.beforeBytes || 0)) : 0,
+    removedCount: emptied ? Math.max(0, Number(parsed.beforeCount || 0)) : 0,
+    error: emptied
+      ? null
+      : parsed.error || 'Windows Recycle Bin could not be verified as emptied.',
   };
 }
 
@@ -590,6 +623,25 @@ function parseTaskSchedulerXml(xmlText) {
 }
 
 /**
+ * Resolve whether a headless scheduled scan must enforce AC-only power gating.
+ * Fails closed: if Task Scheduler XML cannot be read or parsed, require verified AC Online power.
+ */
+function resolveHeadlessPowerRequirement(taskState) {
+  if (!taskState || taskState.exists !== true || !taskState.schedule) {
+    return {
+      requireAcPower: true,
+      scheduleReadable: false,
+      reason: 'schedule-unreadable-fail-closed',
+    };
+  }
+  return {
+    requireAcPower: Boolean(taskState.schedule.pluggedInOnly),
+    scheduleReadable: true,
+    reason: taskState.schedule.pluggedInOnly ? 'schedule-requires-ac' : 'schedule-allows-battery',
+  };
+}
+
+/**
  * Item 4 fix: Fail-closed AC-power gate for headless scheduled scans.
  * When pluggedInOnly is true, allow ONLY when PowerLineStatus explicitly returned 'Online'.
  */
@@ -706,109 +758,265 @@ function isAllowedNavigationUrl(targetUrl, options = {}) {
   return false;
 }
 
-/**
- * Lexical containment check (does not inspect filesystem reparse points).
- */
-function isPathInsideRoot(candidatePath, rootDir) {
-  if (!candidatePath || !rootDir) return false;
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedCandidate = path.resolve(candidatePath);
-  const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const normCand = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
-  return normCand.startsWith(normRoot + path.sep);
+function normalizePathForCompare(targetPath, pathApi, platform) {
+  const resolved = pathApi.resolve(targetPath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameNormalizedPath(a, b, pathApi, platform) {
+  return normalizePathForCompare(a, pathApi, platform) === normalizePathForCompare(b, pathApi, platform);
+}
+
+function isSegmentNameMatch(realBase, segment, platform) {
+  const same =
+    platform === 'win32'
+      ? realBase.toLowerCase() === segment.toLowerCase()
+      : realBase === segment;
+  if (same) return true;
+  // On Windows, allow legitimate 8.3 short-path expansion (e.g., ADMINI~1 -> Administrator)
+  // only when the parent directory continuity check already succeeded.
+  if (platform === 'win32' && segment.includes('~')) return true;
+  return false;
 }
 
 /**
- * Item 2 fix: Filesystem-verified realpath & intermediate symlink/junction containment check.
- * Walks every path segment from rootDir down to candidatePath verifying NO intermediate
- * directory (or final target) is a symbolic link/junction, AND verifies canonical realpath
- * stays strictly inside realpath(rootDir).
+ * Lexical containment check (does not inspect filesystem reparse points).
  */
-function verifyRealPathInsideRoot(candidatePath, rootDir, options = {}) {
-  const fsApi = options.fs || fs;
-  const expectDirectory = Boolean(options.expectDirectory);
+function isPathInsideRoot(candidatePath, rootDir, options = {}) {
+  if (!candidatePath || !rootDir) return false;
+  const pathApi = options.path || path;
+  const platform = options.platform || process.platform;
+  const resolvedRoot = pathApi.resolve(rootDir);
+  const resolvedCandidate = pathApi.resolve(candidatePath);
+  const normRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const normCand = platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+  const prefix = normRoot.endsWith(pathApi.sep) ? normRoot : normRoot + pathApi.sep;
+  return normCand.startsWith(prefix) && normCand.length > prefix.length;
+}
 
-  if (!isPathInsideRoot(candidatePath, rootDir)) {
-    return { ok: false, reason: 'outside-root-lexical' };
+/**
+ * Verify that rootDir AND every ancestor directory from the volume/filesystem root down to rootDir
+ * is a real directory with NO symbolic links or NTFS directory junctions.
+ */
+function verifySafeDirectoryRoot(rootDir, options = {}) {
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    return { ok: false, reason: 'root-unreadable', realRoot: null };
   }
+  const fsApi = options.fs || fs;
+  const pathApi = options.path || path;
+  const platform = options.platform || process.platform;
 
   const realpathFn =
     typeof fsApi.realpathSync?.native === 'function'
       ? fsApi.realpathSync.native
       : fsApi.realpathSync;
 
-  let realRoot;
+  const resolvedRoot = pathApi.resolve(rootDir);
+  const fsRoot = pathApi.parse(resolvedRoot).root;
+  const relFromFsRoot = pathApi.relative(fsRoot, resolvedRoot);
+  if (!relFromFsRoot || relFromFsRoot.startsWith('..') || pathApi.isAbsolute(relFromFsRoot)) {
+    return { ok: false, reason: 'root-is-volume-root', realRoot: null };
+  }
+
+  let realParent;
   try {
-    realRoot = realpathFn(path.resolve(rootDir));
+    realParent = realpathFn(fsRoot);
   } catch {
-    return { ok: false, reason: 'root-unreadable' };
+    return { ok: false, reason: 'root-unreadable', realRoot: null };
   }
 
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedCandidate = path.resolve(candidatePath);
-  const relative = path.relative(resolvedRoot, resolvedCandidate);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    return { ok: false, reason: 'outside-root-relative' };
-  }
+  const segments = relFromFsRoot.split(pathApi.sep).filter(Boolean);
+  let cursor = fsRoot;
 
-  // Walk each segment from resolvedRoot -> resolvedCandidate rejecting symlinks/junctions
-  const segments = relative.split(path.sep).filter(Boolean);
-  let cursor = resolvedRoot;
   for (let i = 0; i < segments.length; i += 1) {
-    cursor = path.join(cursor, segments[i]);
+    const segment = segments[i];
+    const isRootTarget = i === segments.length - 1;
+    cursor = pathApi.join(cursor, segment);
+
     let st;
     try {
       st = fsApi.lstatSync(cursor);
     } catch {
-      return { ok: false, reason: 'missing-or-unreadable' };
-    }
-    if (st.isSymbolicLink()) {
-      return { ok: false, reason: i < segments.length - 1 ? 'ancestor-reparse-point' : 'target-symlink' };
+      return { ok: false, reason: 'root-unreadable', realRoot: null };
     }
 
+    if (st.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: isRootTarget ? 'root-symlink' : 'root-ancestor-reparse-point',
+        realRoot: null,
+      };
+    }
+
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        reason: isRootTarget ? 'root-not-directory' : 'root-ancestor-not-directory',
+        realRoot: null,
+      };
+    }
+
+    let realCursor;
+    try {
+      realCursor = realpathFn(cursor);
+    } catch {
+      return {
+        ok: false,
+        reason: isRootTarget ? 'root-realpath-failed' : 'root-ancestor-realpath-failed',
+        realRoot: null,
+      };
+    }
+
+    const realCursorParent = pathApi.dirname(realCursor);
+    if (!isSameNormalizedPath(realCursorParent, realParent, pathApi, platform)) {
+      return {
+        ok: false,
+        reason: isRootTarget ? 'root-junction' : 'root-ancestor-junction',
+        realRoot: null,
+      };
+    }
+
+    const realBase = pathApi.basename(realCursor);
+    if (!isSegmentNameMatch(realBase, segment, platform)) {
+      return {
+        ok: false,
+        reason: isRootTarget ? 'root-junction' : 'root-ancestor-junction',
+        realRoot: null,
+      };
+    }
+
+    realParent = realCursor;
+  }
+
+  return { ok: true, reason: 'verified', realRoot: realParent };
+}
+
+/**
+ * Filesystem-verified full-chain realpath & symlink/junction containment check.
+ * 1. Verifies rootDir and EVERY ancestor from the volume root down has no symlink or junction.
+ * 2. Walks every segment from rootDir down to candidatePath rejecting symlinks/junctions.
+ * 3. Distinguishes already-gone targets (ENOENT beneath a verified safe chain) from unreadable/unsafe paths.
+ */
+function verifyRealPathInsideRoot(candidatePath, rootDir, options = {}) {
+  const fsApi = options.fs || fs;
+  const pathApi = options.path || path;
+  const platform = options.platform || process.platform;
+  const expectDirectory = Boolean(options.expectDirectory);
+
+  if (!isPathInsideRoot(candidatePath, rootDir, { path: pathApi, platform })) {
+    return { ok: false, reason: 'outside-root-lexical', missing: false };
+  }
+
+  const rootCheck = verifySafeDirectoryRoot(rootDir, { fs: fsApi, path: pathApi, platform });
+  if (!rootCheck.ok) {
+    return { ok: false, reason: rootCheck.reason, missing: false };
+  }
+
+  const realRoot = rootCheck.realRoot;
+  const realpathFn =
+    typeof fsApi.realpathSync?.native === 'function'
+      ? fsApi.realpathSync.native
+      : fsApi.realpathSync;
+
+  const resolvedRoot = pathApi.resolve(rootDir);
+  const resolvedCandidate = pathApi.resolve(candidatePath);
+  const relative = pathApi.relative(resolvedRoot, resolvedCandidate);
+  if (!relative || relative.startsWith('..') || pathApi.isAbsolute(relative)) {
+    return { ok: false, reason: 'outside-root-relative', missing: false };
+  }
+
+  const segments = relative.split(pathApi.sep).filter(Boolean);
+  let cursor = resolvedRoot;
+  let realParent = realRoot;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
     const isLast = i === segments.length - 1;
+    cursor = pathApi.join(cursor, segment);
+
+    let st;
+    try {
+      st = fsApi.lstatSync(cursor);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: false, reason: 'already-gone', missing: true };
+      }
+      return { ok: false, reason: 'unreadable', missing: false };
+    }
+
+    if (st.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: isLast ? 'target-symlink' : 'ancestor-reparse-point',
+        missing: false,
+      };
+    }
+
     if (!isLast) {
       if (!st.isDirectory()) {
-        return { ok: false, reason: 'ancestor-not-directory' };
+        return { ok: false, reason: 'ancestor-not-directory', missing: false };
       }
-      // Verify canonical realpath of every intermediate directory stays inside realRoot
-      // (catches Windows NTFS directory junctions that lstat may report as directories)
+      let realCursor;
       try {
-        const realCursor = realpathFn(cursor);
-        if (!isPathInsideRoot(realCursor, realRoot)) {
-          return { ok: false, reason: 'ancestor-junction-escape' };
+        realCursor = realpathFn(cursor);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          return { ok: false, reason: 'already-gone', missing: true };
         }
-      } catch {
-        return { ok: false, reason: 'ancestor-realpath-failed' };
+        return { ok: false, reason: 'ancestor-realpath-failed', missing: false };
       }
+      if (
+        !isPathInsideRoot(realCursor, realRoot, { path: pathApi, platform }) ||
+        !isSameNormalizedPath(pathApi.dirname(realCursor), realParent, pathApi, platform) ||
+        !isSegmentNameMatch(pathApi.basename(realCursor), segment, platform)
+      ) {
+        return { ok: false, reason: 'ancestor-junction-escape', missing: false };
+      }
+      realParent = realCursor;
     } else if (expectDirectory) {
       if (!st.isDirectory()) {
-        return { ok: false, reason: 'target-not-directory' };
+        return { ok: false, reason: 'target-not-directory', missing: false };
       }
+      let realTarget;
       try {
-        const realTarget = realpathFn(cursor);
-        if (!isPathInsideRoot(realTarget, realRoot)) {
-          return { ok: false, reason: 'target-junction-escape' };
+        realTarget = realpathFn(cursor);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          return { ok: false, reason: 'already-gone', missing: true };
         }
-      } catch {
-        return { ok: false, reason: 'target-realpath-failed' };
+        return { ok: false, reason: 'target-realpath-failed', missing: false };
+      }
+      if (
+        !isPathInsideRoot(realTarget, realRoot, { path: pathApi, platform }) ||
+        !isSameNormalizedPath(pathApi.dirname(realTarget), realParent, pathApi, platform) ||
+        !isSegmentNameMatch(pathApi.basename(realTarget), segment, platform)
+      ) {
+        return { ok: false, reason: 'target-junction-escape', missing: false };
       }
     } else {
       if (!st.isFile()) {
-        return { ok: false, reason: 'target-not-file' };
+        return { ok: false, reason: 'target-not-file', missing: false };
       }
+      let realTarget;
       try {
-        const realTarget = realpathFn(cursor);
-        if (!isPathInsideRoot(realTarget, realRoot)) {
-          return { ok: false, reason: 'target-realpath-escape' };
+        realTarget = realpathFn(cursor);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          return { ok: false, reason: 'already-gone', missing: true };
         }
-      } catch {
-        return { ok: false, reason: 'target-realpath-failed' };
+        return { ok: false, reason: 'target-realpath-failed', missing: false };
+      }
+      if (
+        !isPathInsideRoot(realTarget, realRoot, { path: pathApi, platform }) ||
+        !isSameNormalizedPath(pathApi.dirname(realTarget), realParent, pathApi, platform) ||
+        !isSegmentNameMatch(pathApi.basename(realTarget), segment, platform)
+      ) {
+        return { ok: false, reason: 'target-realpath-escape', missing: false };
       }
     }
   }
 
-  return { ok: true, reason: 'verified' };
+  return { ok: true, reason: 'verified', missing: false };
 }
 
 module.exports = {
@@ -823,14 +1031,17 @@ module.exports = {
   computeProcessCpuPercent,
   evaluateRepairOutcome,
   evaluateDiskCleanOutcome,
+  evaluateRecycleBinResult,
   evaluateCategorySummary,
   buildTaskSchedulerXml,
   parseTaskSchedulerXml,
+  resolveHeadlessPowerRequirement,
   shouldRunOnCurrentPower,
   applyScheduleTransition,
   buildStartupApprovedBytes,
   isStartupApprovedEnabled,
   isAllowedNavigationUrl,
   isPathInsideRoot,
+  verifySafeDirectoryRoot,
   verifyRealPathInsideRoot,
 };
