@@ -1,5 +1,5 @@
 # CorePulse Smart Performance — One-Click Windows .exe Builder
-# Run in PowerShell on Windows from the project root:
+# Run in PowerShell on Windows from the CorePulse directory:
 #   npm run build:exe
 
 $ErrorActionPreference = "Stop"

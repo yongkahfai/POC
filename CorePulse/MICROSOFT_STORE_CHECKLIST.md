@@ -20,14 +20,14 @@ appx:
 ```
 
 ## 3. Build the Microsoft Store Package (`.appx`)
-Open PowerShell in the project folder and run:
+Open PowerShell in the `CorePulse/` directory (this folder) and run:
 ```powershell
 npm run build:msix
 ```
 This script automatically generates `build/icon.ico` and all required Microsoft Store PNG tile sizes (`build/appx/*.png`), compiles the React bundle, and outputs the `.appx` package in the `release/` folder. (Microsoft automatically signs the package when you upload it to Partner Center—no paid code-signing certificate is required.)
 
 ## 4. Host Your Privacy Policy URL
-Upload `docs/privacy-policy.html` to GitHub Pages (or any public HTTPS URL) and paste that link into the **Properties → Privacy policy URL** field in Partner Center.
+Upload `CorePulse/docs/privacy-policy.html` to GitHub Pages (or any public HTTPS URL) and paste that link into the **Properties → Privacy policy URL** field in Partner Center.
 
 ## 5. Reviewer Notes for Microsoft Store Certification
 In Partner Center's **Notes for certification** box, include a brief explanation:

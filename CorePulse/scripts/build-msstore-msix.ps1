@@ -1,7 +1,7 @@
 # CorePulse Smart Performance — Microsoft Store MSIX/AppX Package Builder
 # Before running for Store upload, update appx.identityName, appx.publisher,
 # and appx.publisherDisplayName in electron-builder.yml with your Partner Center values.
-# Run in PowerShell on Windows:
+# Run in PowerShell on Windows from the CorePulse directory:
 #   npm run build:msix
 
 $ErrorActionPreference = "Stop"
