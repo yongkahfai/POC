@@ -1,172 +1,212 @@
 import { useState } from 'react';
-import { HeroDiagnosticCard } from './components/HeroDiagnosticCard';
+import { Info, Menu } from 'lucide-react';
+import { BatteryWorkspace } from './components/BatteryWorkspace';
+import { LiveMonitorWorkspace } from './components/LiveMonitorWorkspace';
 import {
-  AboutPrivacyModal,
-  ScanHistoryDrawer,
-  ToastBanner,
+  AboutModal,
+  ConfirmActionModal,
+  HistoryModal,
+  ToastStack,
 } from './components/Overlays';
-import { ResultsOverviewTab } from './components/ResultsOverviewTab';
-import { SidebarRail } from './components/SidebarRail';
-import { SmartUtilityTab } from './components/SmartUtilityTab';
-import { TopBar } from './components/TopBar';
+import { OverviewWorkspace } from './components/OverviewWorkspace';
+import { ProfilesWorkspace } from './components/ProfilesWorkspace';
+import { SidebarNav } from './components/SidebarNav';
+import { StartupUndoWorkspace } from './components/StartupUndoWorkspace';
+import { StorageWorkspace } from './components/StorageWorkspace';
 import { usePerformanceStore } from './hooks/usePerformanceStore';
-import { PrimaryTab } from './types/performance';
+import { WorkspaceSection } from './types/performance';
+
+const SECTION_TITLE: Record<WorkspaceSection, { title: string; subtitle: string }> = {
+  overview: {
+    title: 'Health Overview',
+    subtitle: 'Local Windows diagnostics, verified cleanup, and Task Scheduler automation',
+  },
+  profiles: {
+    title: 'Performance Profiles',
+    subtitle: 'Switch Windows power plans with one-click reversal',
+  },
+  battery: {
+    title: 'Battery Health',
+    subtitle: 'WMI laptop battery wear, capacity, and cycle telemetry',
+  },
+  storage: {
+    title: 'Storage & Large File Hunter',
+    subtitle: 'Drive C:\\ breakdown and 50 MB+ user folder scanner',
+  },
+  startup: {
+    title: 'Startup & Safe Undo',
+    subtitle: 'Native Windows StartupApproved\\Run toggles and restore log',
+  },
+  monitor: {
+    title: 'Live Resource Monitor',
+    subtitle: 'Real-time CPU, RAM, physical disk I/O, network, and process controls',
+  },
+};
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<PrimaryTab>('overview');
   const store = usePerformanceStore();
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const handleStartScan = () => {
-    setActiveTab('overview');
-    store.startScan();
-  };
+  const headerMeta = SECTION_TITLE[store.activeSection];
 
   return (
-    <div id="top" className="min-h-screen bg-[#141416] text-[#F1F3F5]">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        historyCount={store.scanHistory.length}
-        onOpenHistory={() => store.setHistoryDrawerOpen(true)}
-        onOpenAbout={() => store.setAboutModalOpen(true)}
-        scanPhase={store.scanPhase}
-        onStartScan={handleStartScan}
+    <div className="min-h-screen bg-[#0E1014] text-[#F2F4F8]">
+      <SidebarNav
+        activeSection={store.activeSection}
+        onSelectSection={store.setActiveSection}
+        unresolvedIssues={store.stats.totalUnresolved}
+        activeProfile={store.activeProfile}
+        historyCount={store.history.length + store.scheduledHistory.length}
+        undoCount={store.undoLog.filter((u) => u.canUndo && !u.undone).length}
+        isDesktop={store.isDesktop}
+        onOpenHistory={() => setHistoryOpen(true)}
+        onOpenAbout={() => setAboutOpen(true)}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
       />
 
-      {/* Main 1440px-first two-column Fluent desktop workspace */}
-      <main className="mx-auto max-w-[1360px] px-6 py-6">
-        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-          {/* Left Primary Workspace (~68% width / 8 of 12 cols) */}
-          <div className="space-y-6 lg:col-span-8">
-            <HeroDiagnosticCard
+      <div className="lg:pl-[252px]">
+        {/* Top Workspace Bar */}
+        <header className="sticky top-0 z-20 border-b border-white/[0.07] bg-[#0E1014]/90 px-4 py-4 backdrop-blur-md sm:px-8">
+          <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation menu"
+                className="cursor-pointer rounded-lg border border-white/10 bg-[#171A21] p-2 text-[#CBD5E1] hover:bg-[#1E222B] hover:text-white lg:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="font-display text-base font-semibold text-white truncate sm:text-lg">
+                  {headerMeta.title}
+                </h1>
+                <p className="hidden text-xs text-[#8B95A5] truncate sm:block">
+                  {headerMeta.subtitle}
+                </p>
+              </div>
+            </div>
+
+            <div className="hidden font-mono text-xs text-[#788395] sm:block shrink-0">
+              {store.hardwareSpec.hostname}
+            </div>
+          </div>
+        </header>
+
+        {/* Fix 8: Explicit Sample Preview Mode Banner in Browser Preview */}
+        {!store.isDesktop && (
+          <div className="border-b border-[#F59E0B]/25 bg-[#201A10] px-4 py-2.5 sm:px-8">
+            <div className="mx-auto flex max-w-[1160px] items-center gap-2.5 text-xs text-[#FDE68A]">
+              <Info className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+              <span>
+                <strong>Sample Preview Mode (Browser):</strong> Metrics, charts,
+                findings, and cleanup actions shown here are sample data only and
+                do not read or modify files on your computer. Run the Windows
+                desktop app for live local diagnostics.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Active Workspace Canvas */}
+        <main className="mx-auto max-w-[1160px] px-4 py-6 sm:px-8 sm:py-7">
+          {store.activeSection === 'overview' && (
+            <OverviewWorkspace
+              isDesktop={store.isDesktop}
               scanPhase={store.scanPhase}
               scanProgress={store.scanProgress}
               currentScanLabel={store.currentScanLabel}
               filesScanned={store.filesScanned}
               fixProgress={store.fixProgress}
               currentFixLabel={store.currentFixLabel}
-              totalUnresolved={store.stats.totalUnresolved}
-              totalSelected={store.stats.totalSelected}
-              reclaimableMB={store.stats.reclaimableMB}
+              modules={store.modules}
+              stats={store.stats}
               lastResolvedSummary={store.lastResolvedSummary}
-              onStartScan={handleStartScan}
-              onCancelScan={store.cancelScan}
-              onRunRepair={() => store.runRepair()}
-            />
-
-            {/* Primary Workspace Tabs ("Results & overview" | "Smart Utility") */}
-            <section aria-label="Workspace sections">
-              <div
-                role="tablist"
-                aria-label="Primary sections"
-                className="flex items-end gap-1"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'overview'}
-                  onClick={() => setActiveTab('overview')}
-                  className={`cursor-pointer relative rounded-t-lg px-5 py-3 font-display text-sm font-semibold whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[#9CC7FF] ${
-                    activeTab === 'overview'
-                      ? 'bg-[#1E1F23] text-[#9CC7FF]'
-                      : 'text-[#A1A8B3] hover:text-white'
-                  }`}
-                >
-                  Results &amp; overview
-                  {activeTab === 'overview' && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute inset-x-0 bottom-0 h-[2.5px] bg-[#9CC7FF]"
-                    />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'utility'}
-                  onClick={() => setActiveTab('utility')}
-                  className={`cursor-pointer relative rounded-t-lg px-5 py-3 font-display text-sm font-semibold whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[#9CC7FF] ${
-                    activeTab === 'utility'
-                      ? 'bg-[#1E1F23] text-[#9CC7FF]'
-                      : 'text-[#A1A8B3] hover:text-white'
-                  }`}
-                >
-                  Smart Utility
-                  {activeTab === 'utility' && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute inset-x-0 bottom-0 h-[2.5px] bg-[#9CC7FF]"
-                    />
-                  )}
-                </button>
-              </div>
-
-              {activeTab === 'overview' ? (
-                <ResultsOverviewTab
-                  scanPhase={store.scanPhase}
-                  modules={store.modules}
-                  scannedModulesCount={store.scannedModulesCount}
-                  byCategoryCounts={store.stats.byCategory}
-                  onToggleFinding={store.toggleFindingSelection}
-                  onFixSingleModule={(ids) => store.runRepair(ids)}
-                />
-              ) : (
-                <SmartUtilityTab
-                  startupApps={store.startupApps}
-                  onToggleStartupApp={store.toggleStartupApp}
-                  diskCategories={store.diskCategories}
-                  diskSummary={store.diskSummary}
-                  onCleanDiskFolder={store.cleanDiskFolder}
-                  onCleanAllTempDisk={store.cleanAllTempDisk}
-                  telemetry={store.telemetry}
-                  hardwareSpec={store.hardwareSpec}
-                  processes={store.processes}
-                  monitorPaused={store.monitorPaused}
-                  onToggleMonitorPaused={() =>
-                    store.setMonitorPaused((prev) => !prev)
-                  }
-                  onEndProcess={store.endProcess}
-                />
-              )}
-            </section>
-          </div>
-
-          {/* Right Sidebar Rail (~32% width / 4 of 12 cols) */}
-          <div className="lg:col-span-4">
-            <SidebarRail
-              scanPhase={store.scanPhase}
-              totalUnresolved={store.stats.totalUnresolved}
-              reclaimableMB={store.stats.reclaimableMB}
-              lastResolvedSummary={store.lastResolvedSummary}
-              onStartScan={handleStartScan}
-              onRunRepair={() => store.runRepair()}
-              onOpenUtility={() => setActiveTab('utility')}
+              proofMetrics={store.proofMetrics}
               schedule={store.schedule}
+              scheduleBusy={store.scheduleBusy}
+              scheduledHistory={store.scheduledHistory}
+              hostname={store.hardwareSpec.hostname}
+              onStartScan={store.startScan}
+              onCancelScan={store.cancelScan}
+              onRunRepair={store.requestRepair}
+              onToggleFinding={store.toggleFinding}
               onUpdateSchedule={store.updateSchedule}
             />
-          </div>
-        </div>
-      </main>
+          )}
 
-      {/* History Drawer, About Modal, and Notifications */}
-      <ScanHistoryDrawer
-        open={store.historyDrawerOpen}
-        history={store.scanHistory}
-        onClose={() => store.setHistoryDrawerOpen(false)}
-        onClearHistory={store.clearHistory}
-        onRunScanNow={handleStartScan}
+          {store.activeSection === 'profiles' && (
+            <ProfilesWorkspace
+              activeProfile={store.activeProfile}
+              profileApplying={store.profileApplying}
+              onApplyProfile={store.applyPerformanceProfile}
+            />
+          )}
+
+          {store.activeSection === 'battery' && (
+            <BatteryWorkspace
+              report={store.batteryReport}
+              loading={store.batteryLoading}
+              onRefresh={store.refreshBatteryHealth}
+            />
+          )}
+
+          {store.activeSection === 'storage' && (
+            <StorageWorkspace
+              diskCategories={store.diskCategories}
+              diskSummary={store.diskSummary}
+              largeFiles={store.largeFiles}
+              largeFilesScanning={store.largeFilesScanning}
+              onCleanDiskFolder={store.requestCleanDiskFolder}
+              onCleanAllTempDisk={store.requestCleanAllTempDisk}
+              onScanLargeFiles={store.scanLargeFiles}
+              onTrashLargeFile={store.trashLargeFile}
+              onRevealLargeFile={store.revealLargeFile}
+            />
+          )}
+
+          {store.activeSection === 'startup' && (
+            <StartupUndoWorkspace
+              startupApps={store.startupApps}
+              undoLog={store.undoLog}
+              onToggleStartupApp={store.toggleStartupApp}
+              onUndoAction={store.undoAction}
+              onClearUndoLog={store.clearUndoLog}
+            />
+          )}
+
+          {store.activeSection === 'monitor' && (
+            <LiveMonitorWorkspace
+              telemetry={store.telemetry}
+              hardwareSpec={store.hardwareSpec}
+              processes={store.processes}
+              monitorPaused={store.monitorPaused}
+              onToggleMonitorPaused={() => store.setMonitorPaused((p) => !p)}
+              onEndProcess={store.requestEndProcess}
+            />
+          )}
+        </main>
+      </div>
+
+      <ConfirmActionModal
+        confirmation={store.pendingConfirmation}
+        onConfirm={store.confirmPendingAction}
+        onCancel={store.cancelPendingAction}
       />
 
-      <AboutPrivacyModal
-        open={store.aboutModalOpen}
-        onClose={() => store.setAboutModalOpen(false)}
+      <HistoryModal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        history={store.history}
+        scheduledHistory={store.scheduledHistory}
       />
 
-      <ToastBanner
-        toast={store.toast}
-        onDismiss={() => store.setToast(null)}
-      />
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
+
+      <ToastStack toasts={store.toasts} onDismiss={store.dismissToast} />
     </div>
   );
 }

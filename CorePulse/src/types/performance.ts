@@ -1,12 +1,16 @@
-export type CategoryId = 'tuneup' | 'internet' | 'security';
-
 export type ScanPhase = 'idle' | 'scanning' | 'results' | 'fixing' | 'healthy';
 
-export type PrimaryTab = 'overview' | 'utility';
+export type WorkspaceSection =
+  | 'overview'
+  | 'profiles'
+  | 'battery'
+  | 'storage'
+  | 'startup'
+  | 'monitor';
 
-export type UtilitySubTab = 'startup' | 'disk' | 'monitor';
+export type CategoryId = 'performance' | 'internet' | 'protection';
 
-export type IssueSeverity = 'high' | 'medium' | 'low';
+export type ModuleCheckStatus = 'idle' | 'scanned' | 'not-scanned' | 'unavailable';
 
 export interface DiagnosticFinding {
   id: string;
@@ -15,43 +19,24 @@ export interface DiagnosticFinding {
   detail: string;
   sizeMB?: number;
   impactLabel: string;
-  severity: IssueSeverity;
+  severity: 'low' | 'medium' | 'high';
   selected: boolean;
   resolved: boolean;
+  capHit?: boolean;
 }
 
 export interface DiagnosticModule {
   id: string;
-  categoryId: CategoryId;
+  category: CategoryId;
   title: string;
-  subtitle: string;
-  explanation: string;
-  iconName:
-    | 'trash'
-    | 'pointer'
-    | 'grid'
-    | 'alert'
-    | 'sliders'
-    | 'globe'
-    | 'gauge'
-    | 'wifi'
-    | 'activity'
-    | 'shield'
-    | 'bug'
-    | 'lock'
-    | 'fileCheck';
+  description: string;
+  iconKey: string;
+  checkStatus: ModuleCheckStatus;
+  statusNote?: string;
   findings: DiagnosticFinding[];
 }
 
-export interface CategoryMeta {
-  id: CategoryId;
-  title: string;
-  headline: string;
-  description: string;
-}
-
 export type ScheduleFrequency = 'daily' | 'weekly' | 'monthly';
-
 export type Weekday = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun';
 
 export interface ScanSchedule {
@@ -59,54 +44,51 @@ export interface ScanSchedule {
   frequency: ScheduleFrequency;
   dayOfWeek: Weekday;
   dayOfMonth: number;
-  time24: string; // e.g., "14:55"
+  time24: string;
   pluggedInOnly: boolean;
 }
 
-export interface ScanHistoryEntry {
-  id: string;
+export interface ScheduledScanHistoryEntry {
   timestamp: string;
-  trigger: 'Manual scan' | 'Scheduled scan' | 'Quick repair';
+  status: 'completed' | 'skipped-on-battery' | 'failed';
   issuesFound: number;
-  issuesFixed: number;
-  reclaimedMB: number;
-  status: 'Resolved' | 'Attention needed';
+  filesInspected: number;
+  note: string;
 }
-
-export type StartupImpact = 'High' | 'Medium' | 'Low';
 
 export interface StartupApp {
   id: string;
   name: string;
   publisher: string;
   category: string;
-  impact: StartupImpact;
-  delaySeconds: number;
+  impact: 'High' | 'Medium' | 'Low' | null;
+  delaySeconds: number | null;
   enabled: boolean;
+  command?: string;
 }
 
-export interface DiskFolderItem {
+export interface DiskFolder {
   id: string;
   name: string;
   path: string;
   sizeGB: number;
   cleanable: boolean;
-  cleaned: boolean;
+  cleaned?: boolean;
+  capHit?: boolean;
 }
 
 export interface DiskCategory {
   id: string;
   name: string;
-  description: string;
-  color: string;
   sizeGB: number;
-  cleanable: boolean;
-  folders: DiskFolderItem[];
+  color: string;
+  description: string;
+  folders: DiskFolder[];
 }
 
 export interface TelemetryPoint {
   time: string;
-  cpu: number;
+  cpu: number | null;
   memory: number;
   diskMBs: number;
   networkMbps: number;
@@ -114,16 +96,91 @@ export interface TelemetryPoint {
 
 export interface ActiveProcess {
   id: string;
+  pid?: number;
   name: string;
-  category: 'App' | 'Background' | 'System';
-  cpuPercent: number;
+  category: string;
+  cpuPercent: number | null;
   memoryMB: number;
-  diskMBs: number;
   canEndTask: boolean;
 }
 
-export interface ToastMessage {
+export interface ScanHistoryEntry {
   id: string;
-  text: string;
+  timestamp: string;
+  issuesFound: number;
+  issuesFixed: number;
+  spaceReclaimedMB: number;
+  durationSec: number;
+  mode: 'Manual' | 'Scheduled';
+}
+
+export type PerformanceProfileId = 'gaming' | 'work' | 'battery';
+
+export interface PerformanceProfile {
+  id: PerformanceProfileId;
+  desktopId: 'gaming-boost' | 'balanced' | 'silent-battery';
+  title: string;
+  tagline: string;
+  windowsPlan: string;
+  actions: string[];
+}
+
+export interface BatteryHealthReport {
+  present: boolean;
+  deviceName?: string;
+  healthPercent: number | null;
+  wearPercent: number | null;
+  designCapacityMWh: number | null;
+  fullChargeCapacityMWh: number | null;
+  cycleCount: number | null;
+  chargePercent: number | null;
+  status?: string;
+  estimatedRuntimeMin?: number | null;
+  dischargeRateMW?: number | null;
+}
+
+export interface LargeFileItem {
+  id: string;
+  name: string;
+  path: string;
+  folderLabel: string;
+  sizeMB: number;
+  modifiedAt: string;
+  extension?: string;
+}
+
+export interface UndoLogEntry {
+  id: string;
+  timestamp: string;
+  kind: 'startup-toggle' | 'power-profile' | 'run-key-removed' | 'file-cleanup' | 'large-file-trash';
+  title: string;
+  detail: string;
+  canUndo: boolean;
+  undone?: boolean;
+  payload?: Record<string, unknown>;
+}
+
+export interface ProofMetrics {
+  beforeIssues: number | null;
+  afterIssues: number | null;
+  reclaimedMB: number;
+  filesRemoved: number;
+  startupDisabledCount: number;
+  startupSavedSec: number | null;
+}
+
+export interface ToastNotice {
+  id: string;
+  message: string;
   tone: 'info' | 'success' | 'warning';
+}
+
+export interface PendingConfirmation {
+  kind: 'repair' | 'disk-clean' | 'end-process';
+  title: string;
+  description: string;
+  details: string[];
+  confirmLabel: string;
+  destructive?: boolean;
+  payload: Record<string, unknown>;
 }

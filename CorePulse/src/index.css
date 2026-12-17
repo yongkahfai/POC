@@ -1,28 +1,34 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  /* Fix 11: Offline native Windows system typography — zero outbound network requests */
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #141416;
-  --color-surface: #1E1F23;
-  --color-surface-elevated: #25272C;
-  --color-surface-hover: #2A2D34;
-  --color-hero-start: #0A1838;
-  --color-hero-end: #102A60;
-  --color-fluent-sky: #9CC7FF;
-  --color-fluent-sky-hover: #B4D5FF;
-  --color-fluent-cobalt: #1E4FBD;
-  --color-fluent-cobalt-hover: #255BD3;
-  --color-fluent-gold: #F5B951;
+  /* Obsidian Mica Design System */
+  --color-canvas: #0E1014;
+  --color-rail: #12151B;
+  --color-surface: #171A21;
+  --color-surface-elevated: #1E222B;
+  --color-surface-hover: #242936;
+  --color-border-subtle: rgba(255, 255, 255, 0.07);
+  --color-border-strong: rgba(255, 255, 255, 0.13);
+
+  /* Electric Cyan / Emerald / Amber / Rose Signal Palette */
+  --color-accent: #38BDF8;
+  --color-accent-hover: #56CBF9;
+  --color-accent-deep: #0284C7;
+  --color-emerald: #10B981;
+  --color-amber: #F59E0B;
+  --color-rose: #F43F5E;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     background-color: var(--color-canvas);
-    color: #f1f3f5;
+    color: #F2F4F8;
     color-scheme: dark;
   }
 
@@ -31,7 +37,7 @@
   h3,
   h4 {
     font-family: var(--font-display);
-    letter-spacing: 0.005em;
+    letter-spacing: -0.015em;
     text-wrap: balance;
   }
 }
@@ -40,23 +46,23 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle Fluent-style dark scrollbar */
+/* Precision dark scrollbar */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #141416;
+  background: #0E1014;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #31343c;
+  background: #272C38;
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #424652;
+  background: #373E4F;
 }
 
 @media (prefers-reduced-motion: reduce) {

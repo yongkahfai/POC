@@ -1,47 +1,66 @@
-import { DiagnosticFinding } from './performance';
+import {
+  DiagnosticFinding,
+  ModuleCheckStatus,
+  ScanSchedule,
+  ScheduledScanHistoryEntry,
+  StartupApp,
+} from './performance';
 
-export interface NativeScanReport {
-  platform: string;
-  hostname: string;
-  filesInspected: number;
-  findingsByModule: Record<string, DiagnosticFinding[]>;
+export interface DesktopScanResult {
+  ok: boolean;
+  busy?: boolean;
+  cancelled?: boolean;
+  error?: string;
+  scanId?: number;
+  platform?: string;
+  hostname?: string;
+  filesInspected?: number;
+  findingsByModule?: Record<string, DiagnosticFinding[]>;
+  moduleStatuses?: Record<string, ModuleCheckStatus>;
+  moduleNotes?: Record<string, string>;
 }
 
-export interface NativeRepairResult {
+export interface DesktopRepairPayload {
+  findingIds: string[];
+  scanId?: number | null;
+}
+
+export interface DesktopRepairResult {
   ok: boolean;
+  busy?: boolean;
+  error?: string;
   fixedIds: string[];
   skippedIds: string[];
   reclaimedMB: number;
   removedFiles: number;
   lockedFiles: number;
+  removedRunKeys?: Array<{
+    name: string;
+    command: string;
+    resolvedPath?: string;
+  }>;
 }
 
-export interface NativeStartupEntry {
-  id: string;
-  name: string;
-  command: string;
-  publisher: string;
-  category: string;
-  impact: 'High' | 'Medium' | 'Low';
-  delaySeconds: number;
-  enabled: boolean;
-}
-
-export interface NativeDiskInfo {
+export interface DesktopDiskInfo {
   usedGB: number;
   freeGB: number;
   totalGB: number;
+  recycleBytes?: number;
+  recycleCount?: number;
   recycleGB: number;
   userTempGB: number;
   crashGB: number;
   browserGB: number;
+  tempCapHit?: boolean;
+  browserCapHit?: boolean;
 }
 
-export interface NativeTelemetrySample {
+export interface DesktopTelemetrySample {
+  sampleSeq: number;
   hostname: string;
   cpuModel: string;
   cpuCores: number;
-  cpu: number;
+  cpu: number | null;
   memory: number;
   totalMemGB: number;
   diskMBs: number;
@@ -50,40 +69,102 @@ export interface NativeTelemetrySample {
     Name: string;
     Id: number;
     MemMB: number;
-    Cpu: number;
+    CpuPercent: number | null;
+    protected: boolean;
   }>;
 }
 
-export interface CorePulseDesktopAPI {
+export interface DesktopBatteryHealth {
+  hasBattery: boolean;
+  chargePercent?: number;
+  statusCode?: number;
+  estimatedRunTimeMin?: number;
+  name?: string;
+  designCapacityMWh?: number;
+  fullChargeCapacityMWh?: number;
+  cycleCount?: number;
+  dischargeRateMW?: number;
+  charging?: boolean;
+  powerOnline?: boolean;
+}
+
+export interface DesktopLargeFilesResult {
+  scannedCount: number;
+  files: Array<{
+    id: string;
+    name: string;
+    path: string;
+    folder: string;
+    extension: string;
+    sizeMB: number;
+    modifiedAt: string;
+  }>;
+}
+
+export interface CorePulseDesktopBridge {
   isDesktop: boolean;
   platform: string;
-  scanSystem: () => Promise<NativeScanReport>;
-  applyRepair: (findingIds: string[]) => Promise<NativeRepairResult>;
-  getStartupApps: () => Promise<NativeStartupEntry[] | null>;
+  scanSystem: () => Promise<DesktopScanResult>;
+  cancelScan: (scanId?: number | null) => Promise<{ ok: boolean; cancelledScanId?: number }>;
+  applyRepair: (payload: DesktopRepairPayload) => Promise<DesktopRepairResult>;
+  getStartupApps: () => Promise<StartupApp[] | null>;
   toggleStartupApp: (payload: {
     name: string;
     enable: boolean;
-  }) => Promise<{ ok: boolean }>;
-  getDiskInfo: () => Promise<NativeDiskInfo | null>;
-  cleanDiskTarget: (
-    targetId: string
-  ) => Promise<{ ok: boolean; freedGB: number; freedMB: number }>;
-  getTelemetry: () => Promise<NativeTelemetrySample>;
+  }) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
+  restoreRunKey: (payload: {
+    name: string;
+    command: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  getDiskInfo: () => Promise<DesktopDiskInfo | null>;
+  cleanDiskTarget: (targetId: string) => Promise<{
+    ok: boolean;
+    error?: string | null;
+    freedGB: number;
+    freedMB: number;
+    removedFiles: number;
+    skippedFiles: number;
+  }>;
+  getTelemetry: () => Promise<DesktopTelemetrySample>;
   endProcess: (payload: {
     pid: number;
     name: string;
   }) => Promise<{ ok: boolean; error?: string | null }>;
-  setSchedule: (schedule: {
-    enabled: boolean;
-    frequency: string;
-    dayOfWeek: string;
-    dayOfMonth: number;
-    time24: string;
-  }) => Promise<{ ok: boolean; error?: string | null }>;
+  getSchedule: () => Promise<{
+    ok: boolean;
+    exists: boolean;
+    schedule: ScanSchedule | null;
+  }>;
+  getScheduledHistory: () => Promise<ScheduledScanHistoryEntry[]>;
+  setSchedule: (schedule: ScanSchedule) => Promise<{
+    ok: boolean;
+    removed?: boolean;
+    error?: string;
+  }>;
+  getBatteryHealth: () => Promise<DesktopBatteryHealth | null>;
+  getPowerProfile: () => Promise<{
+    activeGuid: string | null;
+    profileId: 'gaming-boost' | 'balanced' | 'silent-battery';
+    label: string;
+  }>;
+  applyPowerProfile: (profileId: 'gaming-boost' | 'balanced' | 'silent-battery') => Promise<{
+    ok: boolean;
+    profileId: string;
+    fallbackUsed?: boolean;
+    dnsFlushed?: boolean;
+    error?: string | null;
+  }>;
+  scanLargeFiles: (minSizeMB?: number) => Promise<DesktopLargeFilesResult>;
+  trashFile: (filePath: string) => Promise<{
+    ok: boolean;
+    freedMB?: number;
+    error?: string;
+  }>;
+  showInFolder: (filePath: string) => Promise<{ ok: boolean }>;
 }
 
 declare global {
   interface Window {
-    corepulseDesktop?: CorePulseDesktopAPI;
+    corepulseDesktop?: CorePulseDesktopBridge;
   }
 }

@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "electron": "electron .",
+    "test": "node --test tests/*.test.mjs",
     "build:exe": "powershell -ExecutionPolicy Bypass -File ./scripts/build-windows-exe.ps1",
     "build:msix": "powershell -ExecutionPolicy Bypass -File ./scripts/build-msstore-msix.ps1",
     "preview": "vite preview",
@@ -29,6 +31,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^35.0.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

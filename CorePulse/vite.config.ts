@@ -6,7 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: process.env.ELECTRON_BUILD === 'true' ? './' : '/',
+    // Fix 12: Always emit relative asset paths so Electron file:// loads dist/index.html cleanly
+    base: './',
     plugins: [
       react(),
       tailwindcss(),

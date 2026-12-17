@@ -1,155 +1,252 @@
+import { useEffect } from 'react';
 import {
-  Check,
+  AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   Clock,
   Info,
-  Lock,
   ShieldCheck,
-  Trash2,
   X,
 } from 'lucide-react';
 import { APP_ICON_SRC } from '../data/diagnosticsData';
 import { formatStorageMB } from '../hooks/usePerformanceStore';
-import { ScanHistoryEntry, ToastMessage } from '../types/performance';
+import {
+  PendingConfirmation,
+  ScanHistoryEntry,
+  ScheduledScanHistoryEntry,
+  ToastNotice,
+} from '../types/performance';
 
-interface ScanHistoryDrawerProps {
-  open: boolean;
-  history: ScanHistoryEntry[];
-  onClose: () => void;
-  onClearHistory: () => void;
-  onRunScanNow: () => void;
+function useEscapeClose(open: boolean, onClose: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 }
 
-export function ScanHistoryDrawer({
-  open,
-  history,
-  onClose,
-  onClearHistory,
-  onRunScanNow,
-}: ScanHistoryDrawerProps) {
-  if (!open) return null;
+interface ConfirmActionModalProps {
+  confirmation: PendingConfirmation | null;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+export function ConfirmActionModal({
+  confirmation,
+  onConfirm,
+  onCancel,
+}: ConfirmActionModalProps) {
+  useEscapeClose(Boolean(confirmation), onCancel);
+  if (!confirmation) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="history-drawer-title"
-      onClick={onClose}
+      aria-labelledby="confirm-modal-title"
+      onClick={onCancel}
     >
       <div
-        className="flex h-full w-full max-w-md flex-col border-l border-white/15 bg-[#1B1C20] shadow-2xl"
+        className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#161920] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
-          <div>
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle
+              className={`h-5 w-5 shrink-0 ${
+                confirmation.destructive ? 'text-[#FBBF24]' : 'text-[#7DD3FC]'
+              }`}
+              aria-hidden="true"
+            />
             <h2
-              id="history-drawer-title"
+              id="confirm-modal-title"
               className="font-display text-base font-semibold text-white"
             >
-              Scan &amp; Repair History
+              {confirmation.title}
             </h2>
-            <p className="mt-0.5 text-xs text-[#8B93A1]">
-              Stored locally on this device
-            </p>
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Close scan history"
-            className="cursor-pointer rounded-lg p-1.5 text-[#A1A8B3] transition-colors hover:bg-white/10 hover:text-white"
+            onClick={onCancel}
+            aria-label="Cancel action"
+            className="cursor-pointer rounded-md p-1.5 text-[#94A3B8] hover:bg-white/10 hover:text-white"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6">
-          {history.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-lg border border-white/10 bg-[#16171B] px-6 py-12 text-center">
-              <Clock className="h-8 w-8 text-[#6B7280]" />
-              <h3 className="mt-3 font-display text-sm font-semibold text-white">
-                No scans logged yet
-              </h3>
-              <p className="mt-1 text-xs leading-relaxed text-[#8B93A1]">
-                Run your first PC diagnostic scan to record findings, repairs,
-                and storage reclaimed over time.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onRunScanNow();
-                }}
-                className="mt-5 cursor-pointer rounded-full bg-[#9CC7FF] px-5 py-2 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-[#B4D5FF]"
-              >
-                Run first scan
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {history.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-lg border border-white/12 bg-[#16171B] p-4"
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-white">
-                      {entry.trigger}
-                    </span>
-                    <span className="font-mono text-[#8B93A1] tabular-nums">
-                      {entry.timestamp}
-                    </span>
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[#A1A8B3] tabular-nums">
-                    <span>{entry.issuesFound} found</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{entry.issuesFixed} fixed</span>
-                    {entry.reclaimedMB > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatStorageMB(entry.reclaimedMB)}</span>
-                      </>
-                    )}
-                  </div>
-                  <div className="mt-2 flex items-center gap-1.5 text-xs">
-                    {entry.status === 'Resolved' ? (
-                      <span className="inline-flex items-center gap-1 text-[#4ADE80]">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Resolved
-                      </span>
-                    ) : (
-                      <span className="text-[#FBBF24]">Attention needed</span>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <p className="mt-3 text-xs leading-relaxed text-[#A3B0C2]">
+          {confirmation.description}
+        </p>
 
-        {history.length > 0 && (
-          <div className="border-t border-white/10 px-6 py-3.5 flex justify-end">
-            <button
-              type="button"
-              onClick={onClearHistory}
-              className="cursor-pointer inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A8B3] transition-colors hover:text-[#F87171]"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear history
-            </button>
-          </div>
+        {confirmation.details.length > 0 && (
+          <ul className="mt-4 max-h-44 overflow-y-auto space-y-1.5 rounded-xl border border-white/[0.08] bg-[#11141B] p-3.5 font-mono text-[11px] text-[#CBD5E1]">
+            {confirmation.details.map((line) => (
+              <li key={line} className="break-all">
+                • {line}
+              </li>
+            ))}
+          </ul>
         )}
+
+        <div className="mt-5 flex items-center justify-end gap-2.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="cursor-pointer rounded-lg border border-white/12 bg-[#1D212B] px-4 py-2 text-xs font-semibold text-[#CBD5E1] transition-colors hover:bg-[#252B39] hover:text-white"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            className={`cursor-pointer rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors ${
+              confirmation.destructive
+                ? 'bg-[#DC2626] hover:bg-[#EF4444]'
+                : 'bg-[#2563EB] hover:bg-[#3B82F6]'
+            }`}
+          >
+            {confirmation.confirmLabel}
+          </button>
+        </div>
       </div>
     </div>
   );
 }
 
-interface AboutPrivacyModalProps {
+interface HistoryModalProps {
+  open: boolean;
+  onClose: () => void;
+  history: ScanHistoryEntry[];
+  scheduledHistory: ScheduledScanHistoryEntry[];
+}
+
+export function HistoryModal({
+  open,
+  onClose,
+  history,
+  scheduledHistory,
+}: HistoryModalProps) {
+  useEscapeClose(open, onClose);
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="history-modal-title"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl rounded-2xl border border-white/15 bg-[#161920] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <Clock className="h-5 w-5 text-[#7DD3FC]" aria-hidden="true" />
+            <h2
+              id="history-modal-title"
+              className="font-display text-base font-semibold text-white"
+            >
+              Scan &amp; Maintenance History
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close scan history"
+            className="cursor-pointer rounded-md p-1.5 text-[#94A3B8] hover:bg-white/10 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="max-h-[460px] overflow-y-auto px-6 py-4 space-y-5">
+          {scheduledHistory.length > 0 && (
+            <div>
+              <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[#7DD3FC]">
+                <CalendarClock className="h-3.5 w-3.5" />
+                Scheduled Background Runs (Task Scheduler)
+              </div>
+              <div className="space-y-2">
+                {scheduledHistory.map((item, idx) => (
+                  <div
+                    key={`${item.timestamp}-${idx}`}
+                    className="rounded-xl border border-white/[0.08] bg-[#11141B] px-4 py-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[#CBD5E1]">
+                        {new Date(item.timestamp).toLocaleString()}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#7DD3FC]">
+                        {item.status}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[#94A3B8]">{item.note}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="mb-2 text-xs font-semibold text-[#CBD5E1]">
+              Interactive Session Scans
+            </div>
+            {history.length === 0 ? (
+              <div className="rounded-xl border border-white/[0.08] bg-[#11141B] px-4 py-8 text-center text-xs text-[#8B95A5]">
+                No scans recorded yet. Run a PC Scan from Health Overview to log
+                your first diagnostic pass.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {history.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#11141B] px-4 py-3"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-white">
+                          {entry.timestamp}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#7DD3FC]">
+                          {entry.mode}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-[#94A3B8]">
+                        Found {entry.issuesFound} · Fixed {entry.issuesFixed} ·
+                        Duration {entry.durationSec}s
+                      </div>
+                    </div>
+                    <div className="text-right font-mono text-xs font-semibold text-[#34D399] tabular-nums">
+                      {entry.spaceReclaimedMB > 0
+                        ? `+${formatStorageMB(entry.spaceReclaimedMB)}`
+                        : '0 MB'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface AboutModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-export function AboutPrivacyModal({ open, onClose }: AboutPrivacyModalProps) {
+export function AboutModal({ open, onClose }: AboutModalProps) {
+  useEscapeClose(open, onClose);
   if (!open) return null;
 
   return (
@@ -161,74 +258,62 @@ export function AboutPrivacyModal({ open, onClose }: AboutPrivacyModalProps) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-xl border border-white/15 bg-[#1E1F23] p-6 shadow-2xl"
+        className="w-full max-w-md rounded-2xl border border-white/15 bg-[#161920] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center gap-3.5">
+        <div className="flex items-start justify-between">
+          <div className="flex items-center gap-3">
             <img
               src={APP_ICON_SRC}
-              alt="CorePulse Smart Performance app icon"
+              alt="CorePulse icon"
               referrerPolicy="no-referrer"
-              className="h-12 w-12 rounded-xl border border-white/15 object-cover shrink-0"
+              className="h-11 w-11 rounded-xl border border-white/15 object-cover"
             />
             <div>
               <h2
                 id="about-modal-title"
-                className="font-display text-lg font-semibold text-white"
+                className="font-display text-base font-bold text-white"
               >
                 CorePulse Smart Performance
               </h2>
-              <p className="text-xs font-mono text-[#8B93A1] tabular-nums">
-                Version 1.0.0 · Free Windows Utility
+              <p className="font-mono text-xs text-[#8B95A5]">
+                Version 1.0.0 · 100% Free Windows Utility
               </p>
             </div>
           </div>
-
           <button
             type="button"
             onClick={onClose}
             aria-label="Close about dialog"
-            className="cursor-pointer rounded-lg p-1.5 text-[#A1A8B3] transition-colors hover:bg-white/10 hover:text-white"
+            className="cursor-pointer rounded-md p-1.5 text-[#94A3B8] hover:bg-white/10 hover:text-white"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="mt-5 space-y-3.5 text-sm leading-relaxed text-[#CBD5E1]">
-          <div className="rounded-lg border border-white/10 bg-[#191A1E] p-4">
-            <div className="flex items-center gap-2 font-display text-sm font-semibold text-white">
-              <Lock className="h-4 w-4 text-[#9CC7FF]" />
-              <span>100% Local Privacy Guarantee</span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#A1A8B3]">
-              CorePulse Smart Performance runs entirely on your Windows device.
-              Zero personal files, system logs, hardware identifiers, or usage
-              analytics are ever collected or transmitted over the internet.
-            </p>
-          </div>
+        <p className="mt-4 text-xs leading-relaxed text-[#A3B0C2]">
+          CorePulse Smart Performance runs 100% locally on your Windows PC using
+          native OS APIs (Node filesystem APIs, Windows Task Scheduler XML,
+          StartupApproved\Run, PowerCfg, and WMI battery telemetry) with zero
+          telemetry, zero accounts, and zero outbound network requests on launch.
+        </p>
 
-          <div className="rounded-lg border border-white/10 bg-[#191A1E] p-4">
-            <div className="flex items-center gap-2 font-display text-sm font-semibold text-white">
-              <ShieldCheck className="h-4 w-4 text-[#4ADE80]" />
-              <span>User-Controlled System Maintenance</span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#A1A8B3]">
-              Every cleanup and optimization action—including temporary folder
-              removal, Recycle Bin clearing, DNS cache flushing, and user
-              startup toggles—requires your explicit selection and confirmation.
-              Locked system files and protected OS processes are always skipped
-              safely.
-            </p>
+        <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#11141B] p-4 space-y-2 text-xs text-[#CBD5E1]">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-[#34D399] shrink-0" />
+            <span>Zero subscriptions, ads, or external font/CDN requests</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Info className="h-4 w-4 text-[#7DD3FC] shrink-0" />
+            <span>Explicit pre-delete confirmations &amp; reversible StartupApproved toggles</span>
           </div>
         </div>
 
-        <div className="mt-5 flex items-center justify-between gap-4 border-t border-white/10 pt-4 text-xs text-[#8B93A1]">
-          <span>Free software · No subscriptions or ads</span>
+        <div className="mt-5 flex justify-end">
           <button
             type="button"
             onClick={onClose}
-            className="cursor-pointer rounded-full bg-[#9CC7FF] px-5 py-2 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-[#B4D5FF]"
+            className="cursor-pointer rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3B82F6]"
           >
             Done
           </button>
@@ -238,34 +323,48 @@ export function AboutPrivacyModal({ open, onClose }: AboutPrivacyModalProps) {
   );
 }
 
-interface ToastBannerProps {
-  toast: ToastMessage | null;
-  onDismiss: () => void;
+interface ToastStackProps {
+  toasts: ToastNotice[];
+  onDismiss: (id: string) => void;
 }
 
-export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
-  if (!toast) return null;
+export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
+  if (toasts.length === 0) return null;
 
   return (
     <div
-      role="status"
+      className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col gap-2"
       aria-live="polite"
-      className="fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-white/15 bg-[#23262E] px-4 py-3 text-sm text-white shadow-xl"
     >
-      {toast.tone === 'success' ? (
-        <Check className="h-4 w-4 shrink-0 text-[#4ADE80]" />
-      ) : (
-        <Info className="h-4 w-4 shrink-0 text-[#9CC7FF]" />
-      )}
-      <span className="text-xs leading-snug text-[#F3F4F6]">{toast.text}</span>
-      <button
-        type="button"
-        onClick={onDismiss}
-        aria-label="Dismiss notification"
-        className="ml-auto cursor-pointer rounded p-0.5 text-[#8B93A1] hover:text-white"
-      >
-        <X className="h-3.5 w-3.5" />
-      </button>
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          className={`pointer-events-auto flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium shadow-xl ${
+            toast.tone === 'success'
+              ? 'border-[#34D399]/35 bg-[#122620] text-[#D1FAE5]'
+              : toast.tone === 'warning'
+                ? 'border-[#F59E0B]/40 bg-[#271F11] text-[#FEF3C7]'
+                : 'border-white/15 bg-[#191E28] text-[#F1F5F9]'
+          }`}
+        >
+          {toast.tone === 'success' ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" />
+          ) : toast.tone === 'warning' ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+          ) : (
+            <Info className="h-4 w-4 shrink-0 text-[#7DD3FC]" />
+          )}
+          <span className="flex-1 leading-snug">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => onDismiss(toast.id)}
+            aria-label="Dismiss notification"
+            className="cursor-pointer rounded p-0.5 text-white/60 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
     </div>
   );
 }

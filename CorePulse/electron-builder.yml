@@ -28,7 +28,7 @@ portable:
 appx:
   applicationId: CorePulseSmartPerformance
   displayName: CorePulse Smart Performance
-  backgroundColor: "#141416"
+  backgroundColor: "#0E1014"
   # Replace the three values below with the exact strings from Microsoft Partner Center
   # (Product management -> Product identity) before uploading to Microsoft Store:
   identityName: CorePulse.SmartPerformance
