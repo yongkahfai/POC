@@ -1,12 +1,15 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, shell, Tray } = require('electron');
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 const {
+  POWER_PLAN_GUIDS,
+  PROFILE_IDS,
+  PROFILE_META,
   normalizeProcessName,
   isProtectedProcess,
   resolveRunCommandExecutable,
@@ -24,19 +27,36 @@ const {
   isAllowedNavigationUrl,
   verifySafeDirectoryRoot,
   verifyRealPathInsideRoot,
+  isValidProfileId,
+  isValidPowerGuid,
+  cloneDefaultLevers,
+  sanitizeProfileLevers,
+  parsePowercfgActiveScheme,
+  parsePowercfgTimeoutOutput,
+  parseRegDwordOutput,
+  evaluateProfileApplyOutcome,
+  planBaselineRestoreSteps,
+  shouldHideWindowOnClose,
+  buildTrayTooltip,
 } = require('./coreRules.cjs');
 
 const IS_WIN = process.platform === 'win32';
 const TASK_NAME = 'CorePulseSmartPerformanceScan';
 const MAX_SCAN_ENTRIES_PER_ROOT = 8000;
-const POWER_GUIDS = {
-  balanced: '381b4222-f694-41f0-9685-ff5bb260df2e',
-  'high-performance': '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',
-  'power-saver': 'a1841308-3541-4fab-bc81-f71556f20b4a',
-};
+const POWER_GUIDS = POWER_PLAN_GUIDS;
 
 // Runtime Windows elevation state (Administrator vs Standard User)
 let isRunningAsAdmin = false;
+
+// Main window, System Tray, and profile optimization runtime state
+let mainWindow = null;
+let appTray = null;
+let isQuitting = false;
+let profileOpBusy = false;
+let busyProfileId = null;
+let restoringBaseline = false;
+let lastKnownPowerName = null;
+let cachedProfileTrayState = null;
 
 // Operation lock, monotonic scan IDs, cancellation set, and immutable per-scan snapshots
 let activeOperation = 'idle'; // 'idle' | 'scanning' | 'repairing'
@@ -1057,7 +1077,7 @@ async function runScheduledScanHeadless() {
   }
 }
 
-function createWindow() {
+function resolveAppIconPath() {
   const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
   const fallbackIcon = path.join(
     __dirname,
@@ -1067,12 +1087,275 @@ function createWindow() {
     'images',
     'corepulse_app_icon_1797490224351.jpg'
   );
-  const windowIcon = fs.existsSync(icoPath)
-    ? icoPath
-    : fs.existsSync(fallbackIcon)
-      ? fallbackIcon
-      : undefined;
+  if (fs.existsSync(icoPath)) return icoPath;
+  if (fs.existsSync(fallbackIcon)) return fallbackIcon;
+  return undefined;
+}
 
+function getProfileTrayStatePath() {
+  try {
+    return path.join(app.getPath('userData'), 'profile-tray-state.json');
+  } catch {
+    return path.join(os.tmpdir(), 'corepulse-profile-tray-state.json');
+  }
+}
+
+function createDefaultCustomLeversMap() {
+  const map = {};
+  for (const id of PROFILE_IDS) {
+    map[id] = cloneDefaultLevers(id);
+  }
+  return map;
+}
+
+function loadProfileTrayState() {
+  if (cachedProfileTrayState) return cachedProfileTrayState;
+  const fallback = {
+    activeProfileId: null,
+    customLevers: createDefaultCustomLeversMap(),
+    baseline: null,
+    minimizeToTrayOnClose: true,
+    hasShownTrayHint: false,
+  };
+  try {
+    const file = getProfileTrayStatePath();
+    if (!fs.existsSync(file)) {
+      cachedProfileTrayState = fallback;
+      return cachedProfileTrayState;
+    }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const customLevers = createDefaultCustomLeversMap();
+    if (parsed && parsed.customLevers && typeof parsed.customLevers === 'object') {
+      for (const id of PROFILE_IDS) {
+        if (parsed.customLevers[id]) {
+          customLevers[id] = sanitizeProfileLevers(id, parsed.customLevers[id]);
+        }
+      }
+    }
+    cachedProfileTrayState = {
+      activeProfileId: isValidProfileId(parsed?.activeProfileId) ? parsed.activeProfileId : null,
+      customLevers,
+      baseline: parsed?.baseline && typeof parsed.baseline === 'object' ? parsed.baseline : null,
+      minimizeToTrayOnClose:
+        typeof parsed?.minimizeToTrayOnClose === 'boolean' ? parsed.minimizeToTrayOnClose : true,
+      hasShownTrayHint: Boolean(parsed?.hasShownTrayHint),
+    };
+    return cachedProfileTrayState;
+  } catch {
+    cachedProfileTrayState = fallback;
+    return cachedProfileTrayState;
+  }
+}
+
+function saveProfileTrayState(nextState) {
+  cachedProfileTrayState = nextState;
+  try {
+    const file = getProfileTrayStatePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(nextState, null, 2), 'utf8');
+  } catch {
+    // Non-fatal persistence failure
+  }
+}
+
+function notifyRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+    try {
+      mainWindow.webContents.send(channel, payload);
+    } catch {
+      // Renderer may be reloading or closing
+    }
+  }
+}
+
+function showTrayNotification(title, body) {
+  try {
+    if (IS_WIN && appTray && !appTray.isDestroyed()) {
+      appTray.displayBalloon({
+        title,
+        content: body,
+        noSound: true,
+      });
+      return;
+    }
+    if (Notification.isSupported()) {
+      const note = new Notification({ title, body, silent: true });
+      note.show();
+    }
+  } catch {
+    // Notifications are best-effort
+  }
+}
+
+function showMainWindow(options = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+
+  if (options.section || options.triggerScan) {
+    const payload = {
+      section: options.section || 'overview',
+      triggerScan: Boolean(options.triggerScan),
+    };
+    if (mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once('did-finish-load', () => {
+        notifyRenderer('corepulse:tray-navigate', payload);
+      });
+    } else {
+      notifyRenderer('corepulse:tray-navigate', payload);
+    }
+  }
+}
+
+function hideWindowToTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+  const state = loadProfileTrayState();
+  if (!state.hasShownTrayHint) {
+    saveProfileTrayState({ ...state, hasShownTrayHint: true });
+    showTrayNotification(
+      'CorePulse is running in the system tray',
+      'Right-click the CorePulse tray icon to switch profiles, restore baseline, or quit.'
+    );
+  }
+}
+
+function destroyTray() {
+  if (appTray && !appTray.isDestroyed()) {
+    try {
+      appTray.destroy();
+    } catch {
+      // Ignore tray teardown errors
+    }
+  }
+  appTray = null;
+}
+
+function rebuildTrayMenu() {
+  if (!appTray || appTray.isDestroyed()) return;
+  const state = loadProfileTrayState();
+  const activeLabel = state.activeProfileId
+    ? `Active: ${PROFILE_META[state.activeProfileId].title}`
+    : lastKnownPowerName
+      ? `Windows Plan: ${lastKnownPowerName}`
+      : 'Active: Original Baseline';
+
+  const statusHeader = restoringBaseline
+    ? 'Restoring Original Baseline...'
+    : busyProfileId && isValidProfileId(busyProfileId)
+      ? `Applying ${PROFILE_META[busyProfileId].title}...`
+      : activeLabel;
+
+  const profileMenuItems = PROFILE_IDS.map((id) => ({
+    label: PROFILE_META[id].title,
+    type: 'radio',
+    checked: state.activeProfileId === id,
+    enabled: !profileOpBusy,
+    click: () => {
+      executeOptimizationProfile(id, null, 'tray').catch(() => null);
+    },
+  }));
+
+  const template = [
+    { label: `CorePulse · ${statusHeader}`, enabled: false },
+    {
+      label: 'Open CorePulse',
+      click: () => showMainWindow(),
+    },
+    { type: 'separator' },
+    { label: 'Optimization Profiles', enabled: false },
+    ...profileMenuItems,
+    {
+      label: 'Restore Original Baseline',
+      enabled: Boolean(state.baseline) && !profileOpBusy,
+      click: () => {
+        executeRestoreProfileBaseline('tray').catch(() => null);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Run Quick Scan',
+      click: () => showMainWindow({ section: 'overview', triggerScan: true }),
+    },
+    {
+      label: 'Open Live Monitor',
+      click: () => showMainWindow({ section: 'monitor' }),
+    },
+    {
+      label: 'Flush DNS Cache',
+      enabled: !profileOpBusy,
+      click: () => {
+        executeQuickFlushDns('tray').catch(() => null);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Keep in Tray on Close',
+      type: 'checkbox',
+      checked: state.minimizeToTrayOnClose,
+      click: (menuItem) => {
+        const next = {
+          ...loadProfileTrayState(),
+          minimizeToTrayOnClose: Boolean(menuItem.checked),
+        };
+        saveProfileTrayState(next);
+        rebuildTrayMenu();
+        notifyRenderer('corepulse:profile-state-changed', {
+          source: 'tray',
+          kind: 'tray-prefs',
+          trayPrefs: { minimizeToTrayOnClose: next.minimizeToTrayOnClose },
+        });
+      },
+    },
+    {
+      label: 'Quit CorePulse',
+      click: () => {
+        isQuitting = true;
+        destroyTray();
+        app.quit();
+      },
+    },
+  ];
+
+  appTray.setToolTip(
+    buildTrayTooltip({
+      busyProfileId,
+      restoringBaseline,
+      activeProfileId: state.activeProfileId,
+      activePowerName: lastKnownPowerName,
+    })
+  );
+  appTray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function ensureSystemTray() {
+  if (appTray && !appTray.isDestroyed()) {
+    rebuildTrayMenu();
+    return;
+  }
+  try {
+    const iconPath = resolveAppIconPath();
+    let trayImage = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+    if (!IS_WIN && !trayImage.isEmpty()) {
+      trayImage = trayImage.resize({ width: 18, height: 18 });
+    }
+    appTray = new Tray(trayImage);
+    appTray.on('click', () => showMainWindow());
+    appTray.on('double-click', () => showMainWindow());
+    rebuildTrayMenu();
+  } catch {
+    appTray = null;
+  }
+}
+
+function createWindow() {
+  const windowIcon = resolveAppIconPath();
   const indexHtmlPath = path.join(__dirname, '..', 'dist', 'index.html');
   const devServerUrl = process.env.VITE_DEV_SERVER_URL || '';
 
@@ -1093,6 +1376,8 @@ function createWindow() {
     },
   });
 
+  mainWindow = win;
+
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   const navOptions = { indexHtmlPath, devServerUrl };
@@ -1105,6 +1390,21 @@ function createWindow() {
   win.webContents.on('will-redirect', (event, targetUrl) => {
     if (!isAllowedNavigationUrl(targetUrl, navOptions)) {
       event.preventDefault();
+    }
+  });
+
+  win.on('close', (event) => {
+    const state = loadProfileTrayState();
+    if (shouldHideWindowOnClose(state.minimizeToTrayOnClose, isQuitting)) {
+      event.preventDefault();
+      ensureSystemTray();
+      hideWindowToTray();
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
     }
   });
 
@@ -1130,9 +1430,15 @@ ipcMain.handle('corepulse:get-privilege-status', async () => {
 });
 
 ipcMain.handle('corepulse:relaunch-as-admin', async () => {
+  // Release single-instance lock before spawning elevated instance so it isn't blocked.
+  app.releaseSingleInstanceLock();
   const res = await relaunchElevated();
   if (res.ok) {
+    isQuitting = true;
+    destroyTray();
     setTimeout(() => app.quit(), 150);
+  } else {
+    app.requestSingleInstanceLock();
   }
   return res;
 });
@@ -2153,92 +2459,665 @@ ipcMain.handle('corepulse:get-battery-health', async () => {
   }
 });
 
-// Item 5 fix: Never fabricate 'balanced' when powercfg /getactivescheme fails or returns unreadable output
-ipcMain.handle('corepulse:get-power-profile', async () => {
-  if (!IS_WIN) {
-    return { ok: false, activeGuid: null, profileId: null, label: 'Unavailable' };
-  }
+// ============================================================================
+// Activity-Based Optimization Profile Engine (Real Windows OS Levers + Baseline)
+// ============================================================================
 
-  const res = await runCommand('powercfg.exe', ['/getactivescheme'], 8000);
-  if (!res.ok || !res.stdout) {
+const GAME_MODE_REG_PATH = 'HKCU\\Software\\Microsoft\\GameBar';
+const GAME_MODE_REG_VALUE = 'AutoGameModeEnabled';
+const TRANSPARENCY_REG_PATH = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
+const TRANSPARENCY_REG_VALUE = 'EnableTransparency';
+
+async function inspectProfileSystemState() {
+  if (!IS_WIN) {
     return {
       ok: false,
-      activeGuid: null,
-      profileId: null,
-      label: 'Unavailable',
-      error: res.stderr || res.error || 'Could not query active Windows power scheme.',
+      capturedAt: new Date().toISOString(),
+      powerSchemeGuid: null,
+      powerSchemeName: null,
+      powerTarget: null,
+      timeouts: {
+        monitorAcMin: null,
+        standbyAcMin: null,
+        monitorDcMin: null,
+        standbyDcMin: null,
+      },
+      gameMode: { exists: false, value: null },
+      transparency: { exists: false, value: null },
+      error: 'Live Windows profile telemetry requires the Windows desktop runtime.',
     };
   }
 
-  const match = /([0-9a-fA-F-]{36})\s+\(([^)]+)\)/.exec(res.stdout);
-  if (!match) {
-    return {
-      ok: false,
-      activeGuid: null,
-      profileId: null,
-      label: 'Unavailable',
-      error: 'Unrecognized powercfg output.',
-    };
+  const [schemeRes, videoRes, sleepRes, gameModeRes, transpRes] = await Promise.all([
+    runCommand('powercfg.exe', ['/getactivescheme'], 8000),
+    runCommand('powercfg.exe', ['/q', 'SCHEME_CURRENT', 'SUB_VIDEO', 'VIDEOIDLE'], 8000),
+    runCommand('powercfg.exe', ['/q', 'SCHEME_CURRENT', 'SUB_SLEEP', 'STANDBYIDLE'], 8000),
+    runCommand('reg.exe', ['query', GAME_MODE_REG_PATH, '/v', GAME_MODE_REG_VALUE], 6000),
+    runCommand('reg.exe', ['query', TRANSPARENCY_REG_PATH, '/v', TRANSPARENCY_REG_VALUE], 6000),
+  ]);
+
+  const parsedScheme = schemeRes.ok ? parsePowercfgActiveScheme(schemeRes.stdout) : { guid: null, name: null, target: null };
+  const video = videoRes.ok ? parsePowercfgTimeoutOutput(videoRes.stdout) : { acMin: null, dcMin: null };
+  const sleep = sleepRes.ok ? parsePowercfgTimeoutOutput(sleepRes.stdout) : { acMin: null, dcMin: null };
+  const gameMode = gameModeRes.ok
+    ? parseRegDwordOutput(gameModeRes.stdout, GAME_MODE_REG_VALUE)
+    : { exists: false, value: null };
+  const transparency = transpRes.ok
+    ? parseRegDwordOutput(transpRes.stdout, TRANSPARENCY_REG_VALUE)
+    : { exists: false, value: null };
+
+  if (parsedScheme.name) {
+    lastKnownPowerName = parsedScheme.name;
   }
 
-  const guid = match[1].toLowerCase();
-  const label = match[2];
+  return {
+    ok: Boolean(parsedScheme.guid || video.acMin !== null || sleep.acMin !== null),
+    capturedAt: new Date().toISOString(),
+    powerSchemeGuid: parsedScheme.guid,
+    powerSchemeName: parsedScheme.name,
+    powerTarget: parsedScheme.target,
+    timeouts: {
+      monitorAcMin: video.acMin,
+      standbyAcMin: sleep.acMin,
+      monitorDcMin: video.dcMin,
+      standbyDcMin: sleep.dcMin,
+    },
+    gameMode,
+    transparency,
+    error: schemeRes.ok ? null : schemeRes.stderr || schemeRes.error || 'Could not query active power scheme.',
+  };
+}
 
-  let profileId = null;
-  if (guid === POWER_GUIDS['high-performance'] || /high|ultimate|performance/i.test(label)) {
-    profileId = 'gaming-boost';
-  } else if (guid === POWER_GUIDS['power-saver'] || /saver|eco/i.test(label)) {
-    profileId = 'silent-battery';
-  } else if (guid === POWER_GUIDS.balanced || /balanced/i.test(label)) {
-    profileId = 'balanced';
+async function activatePowerSchemeGuid(guid, allowDuplicate = true) {
+  if (!isValidPowerGuid(guid)) {
+    return { ok: false, error: 'Invalid Windows power scheme GUID.' };
   }
-
-  return { ok: true, activeGuid: guid, profileId, label };
-});
-
-// Item 5 fix: Never silently fall back to Balanced while claiming Gaming Boost succeeded
-ipcMain.handle('corepulse:apply-power-profile', async (_event, profileId) => {
-  if (!IS_WIN) {
-    return { ok: false, profileId: null, error: 'Power profiles are only available on Windows desktop.' };
-  }
-
-  let targetGuid = POWER_GUIDS.balanced;
-  if (profileId === 'gaming-boost') targetGuid = POWER_GUIDS['high-performance'];
-  if (profileId === 'silent-battery') targetGuid = POWER_GUIDS['power-saver'];
-
-  let res = await runCommand('powercfg.exe', ['/setactive', targetGuid], 8000);
-
-  if (!res.ok && targetGuid !== POWER_GUIDS.balanced) {
-    const dupRes = await runCommand('powercfg.exe', ['/duplicatescheme', targetGuid], 8000);
-    const createdGuid = /([0-9a-fA-F-]{36})/.exec(dupRes.stdout || '')?.[1];
+  let res = await runCommand('powercfg.exe', ['/setactive', guid], 8000);
+  if (!res.ok && allowDuplicate && guid.toLowerCase() !== POWER_GUIDS.balanced) {
+    const dupRes = await runCommand('powercfg.exe', ['/duplicatescheme', guid], 8000);
+    const createdGuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(dupRes.stdout || '')?.[1];
     if (createdGuid) {
       res = await runCommand('powercfg.exe', ['/setactive', createdGuid], 8000);
     }
   }
+  return {
+    ok: res.ok,
+    error: res.ok
+      ? null
+      : res.stderr ||
+        res.error ||
+        'Windows could not activate the requested power scheme (Modern Standby firmware or permissions may restrict it).',
+  };
+}
 
-  if (!res.ok) {
+async function applyRegDword(regPath, valueName, value) {
+  const num = value === 0 ? '0' : '1';
+  const res = await runCommand(
+    'reg.exe',
+    ['add', regPath, '/v', valueName, '/t', 'REG_DWORD', '/d', num, '/f'],
+    6000
+  );
+  return {
+    ok: res.ok,
+    error: res.ok ? null : res.stderr || res.error || `Could not update ${valueName}.`,
+  };
+}
+
+async function deleteRegValue(regPath, valueName) {
+  const res = await runCommand('reg.exe', ['delete', regPath, '/v', valueName, '/f'], 6000);
+  // If already absent, treat as cleanly restored
+  const combined = `${res.stderr || ''} ${res.stdout || ''}`.toLowerCase();
+  if (!res.ok && (combined.includes('unable to find') || combined.includes('cannot find'))) {
+    return { ok: true, error: null };
+  }
+  return {
+    ok: res.ok,
+    error: res.ok ? null : res.stderr || res.error || `Could not remove ${valueName}.`,
+  };
+}
+
+async function executeOptimizationProfile(profileId, requestedLevers = null, source = 'ui') {
+  if (!IS_WIN) {
     return {
       ok: false,
+      status: 'failed',
       profileId: null,
-      dnsFlushed: false,
-      error:
-        res.stderr ||
-        res.error ||
-        'Windows could not activate the requested power scheme (Modern Standby hardware or permissions may restrict this plan).',
+      steps: [],
+      error: 'Activity optimization profiles require the Windows desktop app.',
+    };
+  }
+  if (!isValidProfileId(profileId)) {
+    return {
+      ok: false,
+      status: 'failed',
+      profileId: null,
+      steps: [],
+      error: 'Unknown optimization profile ID.',
+    };
+  }
+  if (profileOpBusy) {
+    return {
+      ok: false,
+      busy: true,
+      status: 'failed',
+      profileId: null,
+      steps: [],
+      error: 'Another profile switch or baseline restore is already in progress.',
     };
   }
 
-  let dnsFlushed = false;
-  if (profileId === 'gaming-boost') {
-    const dnsRes = await runCommand('ipconfig.exe', ['/flushdns'], 8000);
-    dnsFlushed = dnsRes.ok;
+  profileOpBusy = true;
+  busyProfileId = profileId;
+  rebuildTrayMenu();
+
+  try {
+    const persisted = loadProfileTrayState();
+    const levers = sanitizeProfileLevers(
+      profileId,
+      requestedLevers || persisted.customLevers[profileId]
+    );
+
+    // Persist any custom levers supplied along with activation
+    const nextCustomLevers = {
+      ...persisted.customLevers,
+      [profileId]: levers,
+    };
+
+    // Capture pre-profile Windows baseline once before the first profile change
+    let baseline = persisted.baseline;
+    if (!baseline) {
+      const liveBefore = await inspectProfileSystemState();
+      if (liveBefore.ok) {
+        baseline = liveBefore;
+      }
+    }
+
+    const steps = [];
+
+    // 1. Windows Power Plan (must execute BEFORE timeout changes so timeouts apply to active scheme)
+    if (levers.powerPlan.enabled) {
+      const targetGuid = POWER_GUIDS[levers.powerPlan.target];
+      const planLabel =
+        levers.powerPlan.target === 'high-performance'
+          ? 'High Performance'
+          : levers.powerPlan.target === 'power-saver'
+            ? 'Power Saver'
+            : 'Balanced';
+      const powerRes = await activatePowerSchemeGuid(targetGuid, true);
+      steps.push({
+        lever: 'powerPlan',
+        label: 'Windows Power Plan',
+        status: powerRes.ok ? 'applied' : 'failed',
+        detail: powerRes.ok ? `Activated ${planLabel} scheme.` : powerRes.error,
+        reversible: true,
+      });
+    } else {
+      steps.push({
+        lever: 'powerPlan',
+        label: 'Windows Power Plan',
+        status: 'skipped',
+        detail: 'Disabled in profile customization.',
+        reversible: true,
+      });
+    }
+
+    // 2. Display & Sleep Timeouts (AC & DC)
+    if (levers.displaySleep.enabled) {
+      const cmds = [
+        ['monitor-timeout-ac', levers.displaySleep.monitorAcMin],
+        ['standby-timeout-ac', levers.displaySleep.standbyAcMin],
+        ['monitor-timeout-dc', levers.displaySleep.monitorDcMin],
+        ['standby-timeout-dc', levers.displaySleep.standbyDcMin],
+      ];
+      const errors = [];
+      for (const [setting, mins] of cmds) {
+        const res = await runCommand('powercfg.exe', ['/change', setting, String(mins)], 8000);
+        if (!res.ok) {
+          errors.push(`${setting}: ${res.stderr || res.error || 'failed'}`);
+        }
+      }
+      const fmtMin = (m) => (m === 0 ? 'Never' : `${m}m`);
+      steps.push({
+        lever: 'displaySleep',
+        label: 'Display & Sleep Timeouts',
+        status: errors.length === 0 ? 'applied' : 'failed',
+        detail:
+          errors.length === 0
+            ? `AC ${fmtMin(levers.displaySleep.monitorAcMin)} / ${fmtMin(levers.displaySleep.standbyAcMin)} · DC ${fmtMin(levers.displaySleep.monitorDcMin)} / ${fmtMin(levers.displaySleep.standbyDcMin)}.`
+            : `Failed to update timeouts (${errors[0]}).`,
+        reversible: true,
+      });
+    } else {
+      steps.push({
+        lever: 'displaySleep',
+        label: 'Display & Sleep Timeouts',
+        status: 'skipped',
+        detail: 'Disabled in profile customization.',
+        reversible: true,
+      });
+    }
+
+    // 3. Windows Game Mode (HKCU)
+    if (levers.gameMode.enabled) {
+      const gmRes = await applyRegDword(
+        GAME_MODE_REG_PATH,
+        GAME_MODE_REG_VALUE,
+        levers.gameMode.value ? 1 : 0
+      );
+      steps.push({
+        lever: 'gameMode',
+        label: 'Windows Game Mode',
+        status: gmRes.ok ? 'applied' : 'failed',
+        detail: gmRes.ok
+          ? `Game Mode ${levers.gameMode.value ? 'enabled' : 'disabled'} in HKCU.`
+          : gmRes.error,
+        reversible: true,
+      });
+    } else {
+      steps.push({
+        lever: 'gameMode',
+        label: 'Windows Game Mode',
+        status: 'skipped',
+        detail: 'Disabled in profile customization.',
+        reversible: true,
+      });
+    }
+
+    // 4. Visual Transparency Effects (HKCU)
+    if (levers.transparency.enabled) {
+      const trRes = await applyRegDword(
+        TRANSPARENCY_REG_PATH,
+        TRANSPARENCY_REG_VALUE,
+        levers.transparency.value ? 1 : 0
+      );
+      steps.push({
+        lever: 'transparency',
+        label: 'Visual Transparency',
+        status: trRes.ok ? 'applied' : 'failed',
+        detail: trRes.ok
+          ? `Transparency effects ${levers.transparency.value ? 'enabled' : 'disabled'}.`
+          : trRes.error,
+        reversible: true,
+      });
+    } else {
+      steps.push({
+        lever: 'transparency',
+        label: 'Visual Transparency',
+        status: 'skipped',
+        detail: 'Disabled in profile customization.',
+        reversible: true,
+      });
+    }
+
+    // 5. One-shot DNS Resolver Flush
+    if (levers.flushDns.enabled) {
+      const dnsRes = await runCommand('ipconfig.exe', ['/flushdns'], 8000);
+      steps.push({
+        lever: 'flushDns',
+        label: 'DNS Resolver Cache Flush',
+        status: dnsRes.ok ? 'applied' : 'failed',
+        detail: dnsRes.ok
+          ? 'Windows DNS resolver cache flushed (one-shot).'
+          : dnsRes.stderr || dnsRes.error || 'ipconfig /flushdns failed.',
+        reversible: false,
+      });
+    } else {
+      steps.push({
+        lever: 'flushDns',
+        label: 'DNS Resolver Cache Flush',
+        status: 'skipped',
+        detail: 'Not enabled for this profile.',
+        reversible: false,
+      });
+    }
+
+    const summary = evaluateProfileApplyOutcome(steps);
+    const currentState = await inspectProfileSystemState();
+
+    const nextActiveProfileId =
+      summary.appliedCount > 0 ? profileId : persisted.activeProfileId;
+
+    const nextState = {
+      ...persisted,
+      activeProfileId: nextActiveProfileId,
+      customLevers: nextCustomLevers,
+      baseline: summary.appliedCount > 0 ? baseline : persisted.baseline,
+    };
+    saveProfileTrayState(nextState);
+
+    const payload = {
+      ok: summary.ok,
+      status: summary.status,
+      profileId,
+      profileTitle: PROFILE_META[profileId].title,
+      appliedCount: summary.appliedCount,
+      failedCount: summary.failedCount,
+      skippedCount: summary.skippedCount,
+      steps,
+      currentState,
+      baseline: nextState.baseline,
+      activeProfileId: nextState.activeProfileId,
+      customLevers: nextState.customLevers,
+      source,
+      error:
+        summary.status === 'failed'
+          ? 'None of the enabled Windows levers could be applied.'
+          : summary.status === 'partial'
+            ? `${summary.appliedCount} levers applied, ${summary.failedCount} failed.`
+            : summary.status === 'noop'
+              ? 'All optimization levers are toggled off for this profile.'
+              : null,
+    };
+
+    notifyRenderer('corepulse:profile-state-changed', {
+      source,
+      kind: 'profile-applied',
+      result: payload,
+    });
+
+    if (source === 'tray') {
+      const title =
+        summary.status === 'applied'
+          ? `${PROFILE_META[profileId].title} Active`
+          : summary.status === 'partial'
+            ? `${PROFILE_META[profileId].title} Partially Applied`
+            : `Could not apply ${PROFILE_META[profileId].title}`;
+      const body =
+        summary.status === 'applied'
+          ? `${summary.appliedCount} Windows optimization levers applied.`
+          : payload.error || 'Check CorePulse Profiles for per-lever details.';
+      showTrayNotification(title, body);
+    }
+
+    return payload;
+  } finally {
+    profileOpBusy = false;
+    busyProfileId = null;
+    rebuildTrayMenu();
+  }
+}
+
+async function executeRestoreProfileBaseline(source = 'ui') {
+  if (!IS_WIN) {
+    return {
+      ok: false,
+      status: 'failed',
+      steps: [],
+      error: 'Baseline restore requires the Windows desktop app.',
+    };
+  }
+  if (profileOpBusy) {
+    return {
+      ok: false,
+      busy: true,
+      status: 'failed',
+      steps: [],
+      error: 'Another profile switch or baseline restore is already in progress.',
+    };
   }
 
+  const persisted = loadProfileTrayState();
+  if (!persisted.baseline) {
+    return {
+      ok: false,
+      status: 'noop',
+      steps: [],
+      error: 'No pre-profile Windows baseline is currently stored.',
+    };
+  }
+
+  profileOpBusy = true;
+  restoringBaseline = true;
+  rebuildTrayMenu();
+
+  try {
+    const ops = planBaselineRestoreSteps(persisted.baseline);
+    const steps = [];
+
+    for (const op of ops) {
+      if (op.kind === 'power-guid') {
+        const res = await activatePowerSchemeGuid(op.guid, false);
+        steps.push({
+          lever: op.lever,
+          label: op.label,
+          status: res.ok ? 'applied' : 'failed',
+          detail: res.ok ? `Restored ${op.name}.` : res.error,
+          reversible: true,
+        });
+      } else if (op.kind === 'power-timeout') {
+        const res = await runCommand('powercfg.exe', ['/change', op.setting, String(op.minutes)], 8000);
+        steps.push({
+          lever: op.lever,
+          label: op.label,
+          status: res.ok ? 'applied' : 'failed',
+          detail: res.ok
+            ? `Restored to ${op.minutes === 0 ? 'Never' : `${op.minutes}m`}.`
+            : res.stderr || res.error || `Could not restore ${op.setting}.`,
+          reversible: true,
+        });
+      } else if (op.kind === 'reg-dword-set') {
+        const res = await applyRegDword(op.regPath, op.valueName, op.value);
+        steps.push({
+          lever: op.lever,
+          label: op.label,
+          status: res.ok ? 'applied' : 'failed',
+          detail: res.ok ? `Restored to ${op.value === 1 ? 'On' : 'Off'}.` : res.error,
+          reversible: true,
+        });
+      } else if (op.kind === 'reg-dword-delete') {
+        const res = await deleteRegValue(op.regPath, op.valueName);
+        steps.push({
+          lever: op.lever,
+          label: op.label,
+          status: res.ok ? 'applied' : 'failed',
+          detail: res.ok ? 'Restored to original Windows default (key removed).' : res.error,
+          reversible: true,
+        });
+      }
+    }
+
+    const summary = evaluateProfileApplyOutcome(steps);
+    const currentState = await inspectProfileSystemState();
+
+    // Clear stored baseline & active profile only when restoration completed with zero failures
+    const nextState = {
+      ...persisted,
+      activeProfileId: summary.ok ? null : persisted.activeProfileId,
+      baseline: summary.ok ? null : persisted.baseline,
+    };
+    saveProfileTrayState(nextState);
+
+    const payload = {
+      ok: summary.ok,
+      status: summary.status,
+      appliedCount: summary.appliedCount,
+      failedCount: summary.failedCount,
+      skippedCount: summary.skippedCount,
+      steps,
+      currentState,
+      baseline: nextState.baseline,
+      activeProfileId: nextState.activeProfileId,
+      source,
+      error: summary.ok
+        ? null
+        : summary.status === 'partial'
+          ? `Partially restored baseline (${summary.appliedCount} restored, ${summary.failedCount} failed).`
+          : 'Could not restore original Windows baseline.',
+    };
+
+    notifyRenderer('corepulse:profile-state-changed', {
+      source,
+      kind: 'baseline-restored',
+      result: payload,
+    });
+
+    if (source === 'tray') {
+      showTrayNotification(
+        summary.ok ? 'Windows Baseline Restored' : 'Baseline Restore Incomplete',
+        summary.ok
+          ? `Restored ${summary.appliedCount} original Windows settings.`
+          : payload.error || 'Open CorePulse to review restore details.'
+      );
+    }
+
+    return payload;
+  } finally {
+    profileOpBusy = false;
+    restoringBaseline = false;
+    rebuildTrayMenu();
+  }
+}
+
+async function executeQuickFlushDns(source = 'ui') {
+  if (!IS_WIN) {
+    return { ok: false, error: 'DNS flush requires the Windows desktop app.' };
+  }
+  const res = await runCommand('ipconfig.exe', ['/flushdns'], 8000);
+  const payload = {
+    ok: res.ok,
+    error: res.ok ? null : res.stderr || res.error || 'Could not flush Windows DNS resolver cache.',
+    source,
+  };
+  notifyRenderer('corepulse:profile-state-changed', {
+    source,
+    kind: 'dns-flushed',
+    result: payload,
+  });
+  if (source === 'tray') {
+    showTrayNotification(
+      res.ok ? 'DNS Cache Flushed' : 'DNS Flush Failed',
+      res.ok ? 'Windows DNS resolver cache cleared.' : payload.error
+    );
+  }
+  return payload;
+}
+
+ipcMain.handle('corepulse:get-profile-workspace-state', async () => {
+  const persisted = loadProfileTrayState();
+  const currentState = await inspectProfileSystemState();
+  rebuildTrayMenu();
   return {
     ok: true,
+    currentState,
+    activeProfileId: persisted.activeProfileId,
+    customLevers: persisted.customLevers,
+    baseline: persisted.baseline,
+    trayPrefs: {
+      minimizeToTrayOnClose: persisted.minimizeToTrayOnClose,
+    },
+  };
+});
+
+ipcMain.handle('corepulse:apply-optimization-profile', async (_event, payload) => {
+  const profileId = payload && typeof payload === 'object' ? payload.profileId : payload;
+  const levers = payload && typeof payload === 'object' ? payload.levers || null : null;
+  return executeOptimizationProfile(profileId, levers, 'ui');
+});
+
+ipcMain.handle('corepulse:restore-profile-baseline', async () => {
+  return executeRestoreProfileBaseline('ui');
+});
+
+ipcMain.handle('corepulse:save-profile-levers', async (_event, payload) => {
+  const profileId = payload?.profileId;
+  if (!isValidProfileId(profileId)) {
+    return { ok: false, error: 'Unknown profile ID.' };
+  }
+  const persisted = loadProfileTrayState();
+  const sanitized = sanitizeProfileLevers(profileId, payload?.levers);
+  const nextState = {
+    ...persisted,
+    customLevers: {
+      ...persisted.customLevers,
+      [profileId]: sanitized,
+    },
+  };
+  saveProfileTrayState(nextState);
+  rebuildTrayMenu();
+  return { ok: true, profileId, levers: sanitized, customLevers: nextState.customLevers };
+});
+
+ipcMain.handle('corepulse:reset-profile-levers', async (_event, payload) => {
+  const profileId = payload?.profileId;
+  if (!isValidProfileId(profileId)) {
+    return { ok: false, error: 'Unknown profile ID.' };
+  }
+  const persisted = loadProfileTrayState();
+  const defaults = cloneDefaultLevers(profileId);
+  const nextState = {
+    ...persisted,
+    customLevers: {
+      ...persisted.customLevers,
+      [profileId]: defaults,
+    },
+  };
+  saveProfileTrayState(nextState);
+  rebuildTrayMenu();
+  return { ok: true, profileId, levers: defaults, customLevers: nextState.customLevers };
+});
+
+ipcMain.handle('corepulse:set-tray-prefs', async (_event, payload) => {
+  const persisted = loadProfileTrayState();
+  const minimizeToTrayOnClose =
+    typeof payload?.minimizeToTrayOnClose === 'boolean'
+      ? payload.minimizeToTrayOnClose
+      : persisted.minimizeToTrayOnClose;
+  const nextState = { ...persisted, minimizeToTrayOnClose };
+  saveProfileTrayState(nextState);
+  rebuildTrayMenu();
+  return { ok: true, trayPrefs: { minimizeToTrayOnClose } };
+});
+
+ipcMain.handle('corepulse:minimize-to-tray', async () => {
+  ensureSystemTray();
+  hideWindowToTray();
+  return { ok: true };
+});
+
+ipcMain.handle('corepulse:flush-dns', async () => {
+  return executeQuickFlushDns('ui');
+});
+
+// Legacy power-profile IPC retained for backwards compatibility
+ipcMain.handle('corepulse:get-power-profile', async () => {
+  const live = await inspectProfileSystemState();
+  if (!live.ok || !live.powerSchemeGuid) {
+    return {
+      ok: false,
+      activeGuid: null,
+      profileId: null,
+      label: 'Unavailable',
+      error: live.error || 'Could not query active Windows power scheme.',
+    };
+  }
+  let profileId = null;
+  if (live.powerTarget === 'high-performance') profileId = 'gaming-boost';
+  else if (live.powerTarget === 'power-saver') profileId = 'silent-battery';
+  else if (live.powerTarget === 'balanced') profileId = 'balanced';
+  return {
+    ok: true,
+    activeGuid: live.powerSchemeGuid,
     profileId,
-    dnsFlushed,
-    error: null,
+    label: live.powerSchemeName || 'Custom Power Plan',
+  };
+});
+
+ipcMain.handle('corepulse:apply-power-profile', async (_event, legacyId) => {
+  const mappedId =
+    legacyId === 'gaming-boost'
+      ? 'gaming'
+      : legacyId === 'silent-battery'
+        ? 'battery'
+        : 'work';
+  const result = await executeOptimizationProfile(mappedId, null, 'ui');
+  const dnsStep = Array.isArray(result.steps)
+    ? result.steps.find((s) => s.lever === 'flushDns')
+    : null;
+  return {
+    ok: result.ok,
+    profileId: result.ok ? legacyId : null,
+    dnsFlushed: dnsStep?.status === 'applied',
+    error: result.error,
   };
 });
 
@@ -2348,10 +3227,29 @@ ipcMain.handle('corepulse:show-in-folder', async (_event, filePath) => {
 });
 
 // ============================================================================
-// App Lifecycle (Headless --scheduled-scan + Instant Window Startup)
+// App Lifecycle (Headless --scheduled-scan + Instant Window Startup + System Tray)
 // ============================================================================
 
 const isScheduledScanRun = process.argv.includes('--scheduled-scan');
+
+// Single-instance lock applies ONLY to GUI launches so headless Task Scheduler runs
+// never conflict with a tray-minimized CorePulse window.
+if (!isScheduledScanRun) {
+  const hasLock = app.requestSingleInstanceLock();
+  if (!hasLock) {
+    isQuitting = true;
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      showMainWindow();
+    });
+  }
+}
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  destroyTray();
+});
 
 app.whenReady().then(async () => {
   if (isScheduledScanRun) {
@@ -2367,6 +3265,7 @@ app.whenReady().then(async () => {
   // asInvoker launches (Microsoft Store MSIX & dev) open the window immediately and
   // show the in-app Standard User banner with on-demand "Restart as Administrator".
   createWindow();
+  ensureSystemTray();
 
   if (IS_WIN) {
     checkIsWindowsAdmin()
@@ -2376,13 +3275,24 @@ app.whenReady().then(async () => {
       .catch(() => {
         isRunningAsAdmin = false;
       });
+    inspectProfileSystemState()
+      .then(() => rebuildTrayMenu())
+      .catch(() => null);
   }
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    } else {
+      showMainWindow();
+    }
   });
 });
 
 app.on('window-all-closed', () => {
+  const state = loadProfileTrayState();
+  if (shouldHideWindowOnClose(state.minimizeToTrayOnClose, isQuitting) && appTray && !appTray.isDestroyed()) {
+    return;
+  }
   if (process.platform !== 'darwin') app.quit();
 });

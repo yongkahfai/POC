@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  DEFAULT_CUSTOM_LEVERS_MAP,
   INITIAL_HISTORY,
   INITIAL_MODULES,
   INITIAL_SCHEDULE,
@@ -9,6 +10,7 @@ import {
   SAMPLE_LARGE_FILES,
   SAMPLE_PREVIEW_FINDINGS,
   SAMPLE_PROCESSES,
+  SAMPLE_PROFILE_SYSTEM_STATE,
   SAMPLE_STARTUP_APPS,
   SAMPLE_TELEMETRY,
   UNSCANNED_MODULE_IDS,
@@ -21,9 +23,13 @@ import {
   DiskCategory,
   LargeFileItem,
   ModuleCheckStatus,
+  OptimizationLevers,
   PendingConfirmation,
   PerformanceProfileId,
   PrivilegeStatus,
+  ProfileExecutionReport,
+  ProfileLeverStepResult,
+  ProfileSystemState,
   ProofMetrics,
   ScanHistoryEntry,
   ScanPhase,
@@ -32,6 +38,7 @@ import {
   StartupApp,
   TelemetryPoint,
   ToastNotice,
+  TrayPreferences,
   UndoLogEntry,
   WorkspaceSection,
 } from '../types/performance';
@@ -39,7 +46,45 @@ import {
 const STORAGE_KEYS = {
   history: 'corepulse_history_v4',
   undo: 'corepulse_undo_v4',
+  customLevers: 'corepulse_profile_levers_v1',
+  sampleBaseline: 'corepulse_sample_baseline_v1',
+  trayPrefs: 'corepulse_tray_prefs_v1',
 };
+
+function mergeCustomLevers(
+  candidate: Partial<Record<PerformanceProfileId, OptimizationLevers>> | null | undefined
+): Record<PerformanceProfileId, OptimizationLevers> {
+  const merged = {} as Record<PerformanceProfileId, OptimizationLevers>;
+  for (const profile of PERFORMANCE_PROFILES) {
+    const custom = candidate?.[profile.id];
+    const def = profile.defaultLevers;
+    merged[profile.id] = {
+      powerPlan: {
+        enabled: custom?.powerPlan?.enabled ?? def.powerPlan.enabled,
+        target: custom?.powerPlan?.target ?? def.powerPlan.target,
+      },
+      displaySleep: {
+        enabled: custom?.displaySleep?.enabled ?? def.displaySleep.enabled,
+        monitorAcMin: custom?.displaySleep?.monitorAcMin ?? def.displaySleep.monitorAcMin,
+        standbyAcMin: custom?.displaySleep?.standbyAcMin ?? def.displaySleep.standbyAcMin,
+        monitorDcMin: custom?.displaySleep?.monitorDcMin ?? def.displaySleep.monitorDcMin,
+        standbyDcMin: custom?.displaySleep?.standbyDcMin ?? def.displaySleep.standbyDcMin,
+      },
+      gameMode: {
+        enabled: custom?.gameMode?.enabled ?? def.gameMode.enabled,
+        value: custom?.gameMode?.value ?? def.gameMode.value,
+      },
+      transparency: {
+        enabled: custom?.transparency?.enabled ?? def.transparency.enabled,
+        value: custom?.transparency?.value ?? def.transparency.value,
+      },
+      flushDns: {
+        enabled: custom?.flushDns?.enabled ?? def.flushDns.enabled,
+      },
+    };
+  }
+  return merged;
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -141,14 +186,36 @@ export function usePerformanceStore() {
   );
   const [relaunchBusy, setRelaunchBusy] = useState(false);
 
-  // Differentiator 1: Performance Profiles (null when unreadable on desktop)
+  // Activity Optimization Profiles, Windows Baseline Snapshot, and System Tray Preferences
   const [activeProfile, setActiveProfile] = useState<PerformanceProfileId | null>(() =>
     isDesktop ? null : 'work'
   );
   const [activeProfileLabel, setActiveProfileLabel] = useState<string | null>(() =>
-    isDesktop ? null : 'Balanced Work'
+    isDesktop ? null : 'Balanced (Sample Preview)'
   );
   const [profileApplying, setProfileApplying] = useState<PerformanceProfileId | null>(null);
+  const [profileBaselineRestoring, setProfileBaselineRestoring] = useState(false);
+  const [profileStateRefreshing, setProfileStateRefreshing] = useState(false);
+  const [profileSystemState, setProfileSystemState] = useState<ProfileSystemState | null>(() =>
+    isDesktop ? null : SAMPLE_PROFILE_SYSTEM_STATE
+  );
+  const [profileBaseline, setProfileBaseline] = useState<ProfileSystemState | null>(() =>
+    isDesktop ? null : loadJson<ProfileSystemState | null>(STORAGE_KEYS.sampleBaseline, null)
+  );
+  const [customProfileLevers, setCustomProfileLevers] = useState<
+    Record<PerformanceProfileId, OptimizationLevers>
+  >(() =>
+    mergeCustomLevers(
+      loadJson<Partial<Record<PerformanceProfileId, OptimizationLevers>>>(
+        STORAGE_KEYS.customLevers,
+        DEFAULT_CUSTOM_LEVERS_MAP
+      )
+    )
+  );
+  const [lastProfileReport, setLastProfileReport] = useState<ProfileExecutionReport | null>(null);
+  const [trayPrefs, setTrayPrefs] = useState<TrayPreferences>(() =>
+    loadJson<TrayPreferences>(STORAGE_KEYS.trayPrefs, { minimizeToTrayOnClose: true })
+  );
 
   // Differentiator 2: Battery Health
   const [batteryReport, setBatteryReport] = useState<BatteryHealthReport>(() =>
@@ -220,6 +287,35 @@ export function usePerformanceStore() {
       // Ignore storage quota errors
     }
   }, [undoLog]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.customLevers, JSON.stringify(customProfileLevers));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customProfileLevers]);
+
+  useEffect(() => {
+    if (isDesktop) return;
+    try {
+      if (profileBaseline) {
+        localStorage.setItem(STORAGE_KEYS.sampleBaseline, JSON.stringify(profileBaseline));
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.sampleBaseline);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [isDesktop, profileBaseline]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.trayPrefs, JSON.stringify(trayPrefs));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [trayPrefs]);
 
   const pushToast = useCallback(
     (message: string, tone: ToastNotice['tone'] = 'info') => {
@@ -385,6 +481,34 @@ export function usePerformanceStore() {
     }
   }, []);
 
+  const refreshProfileSystemState = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.isDesktop) {
+      pushToast('Sample Preview state refreshed (run on Windows for live OS queries).', 'info');
+      return;
+    }
+    setProfileStateRefreshing(true);
+    try {
+      const ws = await desktop.getProfileWorkspaceState();
+      if (ws?.ok) {
+        setProfileSystemState(ws.currentState);
+        setActiveProfile(ws.activeProfileId);
+        setActiveProfileLabel(ws.currentState?.powerSchemeName || null);
+        setProfileBaseline(ws.baseline);
+        if (ws.customLevers) {
+          setCustomProfileLevers(mergeCustomLevers(ws.customLevers));
+        }
+        if (ws.trayPrefs) {
+          setTrayPrefs(ws.trayPrefs);
+        }
+      }
+    } catch {
+      pushToast('Could not refresh live Windows profile state.', 'warning');
+    } finally {
+      setProfileStateRefreshing(false);
+    }
+  }, [pushToast]);
+
   // Hydrate real Windows data on Electron launch
   useEffect(() => {
     const desktop = getDesktopBridge();
@@ -394,10 +518,10 @@ export function usePerformanceStore() {
 
     const hydrateAll = async () => {
       try {
-        const [priv, realStartup, powerPlan, schedRes, schedHist] = await Promise.all([
+        const [priv, realStartup, profileWs, schedRes, schedHist] = await Promise.all([
           desktop.getPrivilegeStatus().catch(() => null),
           desktop.getStartupApps().catch(() => null),
-          desktop.getPowerProfile().catch(() => null),
+          desktop.getProfileWorkspaceState().catch(() => null),
           desktop.getSchedule().catch(() => null),
           desktop.getScheduledHistory().catch(() => []),
         ]);
@@ -418,19 +542,17 @@ export function usePerformanceStore() {
           }));
         }
 
-        // Item 5 fix: Never fabricate Balanced when powercfg /getactivescheme failed
-        if (powerPlan?.ok && powerPlan.profileId) {
-          const mapped: PerformanceProfileId =
-            powerPlan.profileId === 'gaming-boost'
-              ? 'gaming'
-              : powerPlan.profileId === 'silent-battery'
-                ? 'battery'
-                : 'work';
-          setActiveProfile(mapped);
-          setActiveProfileLabel(powerPlan.label);
-        } else if (powerPlan?.ok && powerPlan.label) {
-          setActiveProfile(null);
-          setActiveProfileLabel(powerPlan.label);
+        if (profileWs?.ok) {
+          setProfileSystemState(profileWs.currentState);
+          setActiveProfile(profileWs.activeProfileId);
+          setActiveProfileLabel(profileWs.currentState?.powerSchemeName || null);
+          setProfileBaseline(profileWs.baseline);
+          if (profileWs.customLevers) {
+            setCustomProfileLevers(mergeCustomLevers(profileWs.customLevers));
+          }
+          if (profileWs.trayPrefs) {
+            setTrayPrefs(profileWs.trayPrefs);
+          }
         } else {
           setActiveProfile(null);
           setActiveProfileLabel(null);
@@ -1132,47 +1254,234 @@ export function usePerformanceStore() {
     [pushToast, schedule, scheduleBusy]
   );
 
-  // Differentiator 1: Performance Profiles
+  // Activity Optimization Profiles (6 customizable presets + lossless baseline + tray sync)
   const applyPerformanceProfile = useCallback(
-    async (profileId: PerformanceProfileId) => {
+    async (profileId: PerformanceProfileId, overrideLevers?: OptimizationLevers) => {
       const profile = PERFORMANCE_PROFILES.find((p) => p.id === profileId);
-      if (!profile || profileApplying) return;
+      if (!profile || profileApplying || profileBaselineRestoring) return;
 
+      const leversToApply = overrideLevers || customProfileLevers[profileId] || profile.defaultLevers;
       const previousProfile = activeProfile;
       setProfileApplying(profileId);
       const desktop = getDesktopBridge();
 
       try {
         if (desktop?.isDesktop) {
-          const res = await desktop.applyPowerProfile(profile.desktopId);
-          if (!res.ok) {
-            pushToast(res.error || 'Could not switch Windows power plan.', 'warning');
+          const res = await desktop.applyOptimizationProfile({
+            profileId,
+            levers: leversToApply,
+          });
+
+          if (res.currentState) {
+            setProfileSystemState(res.currentState);
+            setActiveProfileLabel(res.currentState.powerSchemeName || null);
+          }
+          if (res.baseline !== undefined) {
+            setProfileBaseline(res.baseline);
+          }
+          if (res.activeProfileId !== undefined) {
+            setActiveProfile(res.activeProfileId);
+          }
+          if (res.customLevers) {
+            setCustomProfileLevers(mergeCustomLevers(res.customLevers));
+          }
+
+          const report: ProfileExecutionReport = {
+            ok: res.ok,
+            status: res.status,
+            kind: 'profile',
+            profileId,
+            title: profile.title,
+            appliedCount: res.appliedCount ?? 0,
+            failedCount: res.failedCount ?? 0,
+            skippedCount: res.skippedCount ?? 0,
+            steps: Array.isArray(res.steps) ? res.steps : [],
+            timestamp: nowStamp(),
+            error: res.error,
+          };
+          setLastProfileReport(report);
+
+          if (report.appliedCount > 0) {
+            const dnsApplied = report.steps.some(
+              (s) => s.lever === 'flushDns' && s.status === 'applied'
+            );
+            recordUndoEntry({
+              kind: 'power-profile',
+              title: `${report.status === 'partial' ? 'Partially applied' : 'Activated'} ${profile.title}`,
+              detail: `${report.appliedCount} lever${report.appliedCount === 1 ? '' : 's'} applied${report.failedCount > 0 ? `, ${report.failedCount} failed` : ''}${dnsApplied ? ' (DNS flush is one-shot)' : ''}.`,
+              canUndo: true,
+              payload: { previousProfile },
+            });
+          }
+
+          if (res.status === 'applied') {
+            pushToast(
+              `${profile.title} active (${report.appliedCount} Windows lever${report.appliedCount === 1 ? '' : 's'} applied).`,
+              'success'
+            );
+          } else if (res.status === 'partial') {
+            pushToast(
+              `${profile.title} partially applied: ${report.appliedCount} applied, ${report.failedCount} failed.`,
+              'warning'
+            );
+          } else {
+            pushToast(res.error || `Could not activate ${profile.title}.`, 'warning');
+          }
+        } else {
+          // Browser Sample Preview Mode
+          const currentSnap = profileSystemState || SAMPLE_PROFILE_SYSTEM_STATE;
+          if (!profileBaseline) {
+            setProfileBaseline({ ...currentSnap, capturedAt: new Date().toISOString() });
+          }
+
+          const steps: ProfileLeverStepResult[] = [];
+          const nextState: ProfileSystemState = {
+            ...currentSnap,
+            capturedAt: new Date().toISOString(),
+            timeouts: { ...currentSnap.timeouts },
+            gameMode: { ...currentSnap.gameMode },
+            transparency: { ...currentSnap.transparency },
+          };
+
+          if (leversToApply.powerPlan.enabled) {
+            const planNames = {
+              balanced: 'Balanced (Sample Preview)',
+              'high-performance': 'High Performance (Sample Preview)',
+              'power-saver': 'Power Saver (Sample Preview)',
+            };
+            nextState.powerTarget = leversToApply.powerPlan.target;
+            nextState.powerSchemeName = planNames[leversToApply.powerPlan.target];
+            steps.push({
+              lever: 'powerPlan',
+              label: 'Windows Power Plan',
+              status: 'applied',
+              detail: `Sample preview: ${planNames[leversToApply.powerPlan.target]}.`,
+              reversible: true,
+            });
+          } else {
+            steps.push({
+              lever: 'powerPlan',
+              label: 'Windows Power Plan',
+              status: 'skipped',
+              detail: 'Disabled in profile customization.',
+              reversible: true,
+            });
+          }
+
+          if (leversToApply.displaySleep.enabled) {
+            nextState.timeouts = {
+              monitorAcMin: leversToApply.displaySleep.monitorAcMin,
+              standbyAcMin: leversToApply.displaySleep.standbyAcMin,
+              monitorDcMin: leversToApply.displaySleep.monitorDcMin,
+              standbyDcMin: leversToApply.displaySleep.standbyDcMin,
+            };
+            const fmt = (m: number) => (m === 0 ? 'Never' : `${m}m`);
+            steps.push({
+              lever: 'displaySleep',
+              label: 'Display & Sleep Timeouts',
+              status: 'applied',
+              detail: `Sample preview: AC ${fmt(nextState.timeouts.monitorAcMin ?? 0)} / ${fmt(nextState.timeouts.standbyAcMin ?? 0)} · DC ${fmt(nextState.timeouts.monitorDcMin ?? 0)} / ${fmt(nextState.timeouts.standbyDcMin ?? 0)}.`,
+              reversible: true,
+            });
+          } else {
+            steps.push({
+              lever: 'displaySleep',
+              label: 'Display & Sleep Timeouts',
+              status: 'skipped',
+              detail: 'Disabled in profile customization.',
+              reversible: true,
+            });
+          }
+
+          if (leversToApply.gameMode.enabled) {
+            nextState.gameMode = { exists: true, value: leversToApply.gameMode.value ? 1 : 0 };
+            steps.push({
+              lever: 'gameMode',
+              label: 'Windows Game Mode',
+              status: 'applied',
+              detail: `Sample preview: Game Mode ${leversToApply.gameMode.value ? 'On' : 'Off'}.`,
+              reversible: true,
+            });
+          } else {
+            steps.push({
+              lever: 'gameMode',
+              label: 'Windows Game Mode',
+              status: 'skipped',
+              detail: 'Disabled in profile customization.',
+              reversible: true,
+            });
+          }
+
+          if (leversToApply.transparency.enabled) {
+            nextState.transparency = {
+              exists: true,
+              value: leversToApply.transparency.value ? 1 : 0,
+            };
+            steps.push({
+              lever: 'transparency',
+              label: 'Visual Transparency',
+              status: 'applied',
+              detail: `Sample preview: Transparency ${leversToApply.transparency.value ? 'On' : 'Off'}.`,
+              reversible: true,
+            });
+          } else {
+            steps.push({
+              lever: 'transparency',
+              label: 'Visual Transparency',
+              status: 'skipped',
+              detail: 'Disabled in profile customization.',
+              reversible: true,
+            });
+          }
+
+          if (leversToApply.flushDns.enabled) {
+            steps.push({
+              lever: 'flushDns',
+              label: 'DNS Resolver Cache Flush',
+              status: 'applied',
+              detail: 'Sample preview: DNS flush simulated (one-shot).',
+              reversible: false,
+            });
+          } else {
+            steps.push({
+              lever: 'flushDns',
+              label: 'DNS Resolver Cache Flush',
+              status: 'skipped',
+              detail: 'Not enabled for this profile.',
+              reversible: false,
+            });
+          }
+
+          const appliedCount = steps.filter((s) => s.status === 'applied').length;
+          const skippedCount = steps.filter((s) => s.status === 'skipped').length;
+
+          if (appliedCount === 0) {
+            pushToast('Enable at least one optimization lever before applying this profile.', 'warning');
             return;
           }
+
+          setProfileSystemState(nextState);
           setActiveProfile(profileId);
-          setActiveProfileLabel(profile.windowsPlan);
-          recordUndoEntry({
-            kind: 'power-profile',
-            title: `Switched profile to ${profile.title}`,
-            detail: res.dnsFlushed
-              ? `${profile.windowsPlan} activated + DNS cache flushed.`
-              : `${profile.windowsPlan} activated.`,
-            canUndo: previousProfile !== null && previousProfile !== profileId,
-            payload: previousProfile ? { previousProfile } : undefined,
+          setActiveProfileLabel(nextState.powerSchemeName);
+          setLastProfileReport({
+            ok: true,
+            status: 'applied',
+            kind: 'profile',
+            profileId,
+            title: profile.title,
+            appliedCount,
+            failedCount: 0,
+            skippedCount,
+            steps,
+            timestamp: nowStamp(),
+            error: null,
           });
-          pushToast(
-            `${profile.title} active${res.dnsFlushed ? ' (DNS cache flushed)' : ''}.`,
-            'success'
-          );
-        } else {
-          setActiveProfile(profileId);
-          setActiveProfileLabel(profile.title);
           recordUndoEntry({
             kind: 'power-profile',
             title: `Sample preview profile: ${profile.title}`,
-            detail: 'Browser preview only — Windows powercfg requires the desktop app.',
-            canUndo: previousProfile !== null && previousProfile !== profileId,
-            payload: previousProfile ? { previousProfile } : undefined,
+            detail: `${appliedCount} sample lever${appliedCount === 1 ? '' : 's'} simulated (browser preview only).`,
+            canUndo: true,
+            payload: { previousProfile },
           });
           pushToast(`Sample preview switched to ${profile.title}.`, 'info');
         }
@@ -1180,8 +1489,285 @@ export function usePerformanceStore() {
         setProfileApplying(null);
       }
     },
-    [activeProfile, profileApplying, pushToast, recordUndoEntry]
+    [
+      activeProfile,
+      customProfileLevers,
+      profileApplying,
+      profileBaseline,
+      profileBaselineRestoring,
+      profileSystemState,
+      pushToast,
+      recordUndoEntry,
+    ]
   );
+
+  const restoreProfileBaseline = useCallback(async () => {
+    if (profileApplying || profileBaselineRestoring || !profileBaseline) return;
+    setProfileBaselineRestoring(true);
+    const desktop = getDesktopBridge();
+
+    try {
+      if (desktop?.isDesktop) {
+        const res = await desktop.restoreProfileBaseline();
+        if (res.currentState) {
+          setProfileSystemState(res.currentState);
+          setActiveProfileLabel(res.currentState.powerSchemeName || null);
+        }
+        if (res.baseline !== undefined) {
+          setProfileBaseline(res.baseline);
+        }
+        if (res.activeProfileId !== undefined) {
+          setActiveProfile(res.activeProfileId);
+        }
+
+        const report: ProfileExecutionReport = {
+          ok: res.ok,
+          status: res.status,
+          kind: 'baseline',
+          profileId: null,
+          title: 'Original Windows Baseline',
+          appliedCount: res.appliedCount ?? 0,
+          failedCount: res.failedCount ?? 0,
+          skippedCount: res.skippedCount ?? 0,
+          steps: Array.isArray(res.steps) ? res.steps : [],
+          timestamp: nowStamp(),
+          error: res.error,
+        };
+        setLastProfileReport(report);
+
+        if (res.ok) {
+          recordUndoEntry({
+            kind: 'power-profile',
+            title: 'Restored Original Windows Baseline',
+            detail: `Reverted ${report.appliedCount} original Windows settings (${res.currentState?.powerSchemeName || 'Original Power Plan'}).`,
+            canUndo: false,
+          });
+          pushToast('Original Windows baseline restored.', 'success');
+        } else {
+          pushToast(
+            res.error || 'Could not completely restore original Windows baseline.',
+            'warning'
+          );
+        }
+      } else {
+        setProfileSystemState(profileBaseline);
+        setActiveProfile(null);
+        setActiveProfileLabel(profileBaseline.powerSchemeName);
+        setProfileBaseline(null);
+        setLastProfileReport({
+          ok: true,
+          status: 'applied',
+          kind: 'baseline',
+          profileId: null,
+          title: 'Original Sample Baseline',
+          appliedCount: 4,
+          failedCount: 0,
+          skippedCount: 0,
+          steps: [
+            {
+              lever: 'powerPlan',
+              label: 'Restore Power Plan',
+              status: 'applied',
+              detail: `Sample preview: Restored ${profileBaseline.powerSchemeName || 'Balanced'}.`,
+              reversible: true,
+            },
+            {
+              lever: 'displaySleep',
+              label: 'Display & Sleep Timeouts',
+              status: 'applied',
+              detail: 'Sample preview: Restored pre-session AC/DC timeouts.',
+              reversible: true,
+            },
+            {
+              lever: 'gameMode',
+              label: 'Windows Game Mode',
+              status: 'applied',
+              detail: 'Sample preview: Restored original Game Mode value.',
+              reversible: true,
+            },
+            {
+              lever: 'transparency',
+              label: 'Visual Transparency',
+              status: 'applied',
+              detail: 'Sample preview: Restored original transparency value.',
+              reversible: true,
+            },
+          ],
+          timestamp: nowStamp(),
+          error: null,
+        });
+        pushToast('Sample preview restored to pre-session baseline.', 'info');
+      }
+    } finally {
+      setProfileBaselineRestoring(false);
+    }
+  }, [profileApplying, profileBaseline, profileBaselineRestoring, pushToast, recordUndoEntry]);
+
+  const updateProfileLevers = useCallback(
+    async (profileId: PerformanceProfileId, nextLevers: OptimizationLevers) => {
+      setCustomProfileLevers((prev) => ({ ...prev, [profileId]: nextLevers }));
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop) {
+        const res = await desktop
+          .saveProfileLevers({ profileId, levers: nextLevers })
+          .catch(() => null);
+        if (res?.ok && res.customLevers) {
+          setCustomProfileLevers(mergeCustomLevers(res.customLevers));
+        }
+      }
+    },
+    []
+  );
+
+  const resetProfileLevers = useCallback(
+    async (profileId: PerformanceProfileId) => {
+      const preset = PERFORMANCE_PROFILES.find((p) => p.id === profileId);
+      if (!preset) return;
+      const cloned: OptimizationLevers = {
+        powerPlan: { ...preset.defaultLevers.powerPlan },
+        displaySleep: { ...preset.defaultLevers.displaySleep },
+        gameMode: { ...preset.defaultLevers.gameMode },
+        transparency: { ...preset.defaultLevers.transparency },
+        flushDns: { ...preset.defaultLevers.flushDns },
+      };
+      setCustomProfileLevers((prev) => ({ ...prev, [profileId]: cloned }));
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop) {
+        const res = await desktop.resetProfileLevers({ profileId }).catch(() => null);
+        if (res?.ok && res.customLevers) {
+          setCustomProfileLevers(mergeCustomLevers(res.customLevers));
+        }
+      }
+      pushToast(`Reset ${preset.title} levers to factory defaults.`, 'info');
+    },
+    [pushToast]
+  );
+
+  const updateTrayPrefs = useCallback(
+    async (minimizeToTrayOnClose: boolean) => {
+      setTrayPrefs({ minimizeToTrayOnClose });
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop) {
+        await desktop.setTrayPrefs({ minimizeToTrayOnClose }).catch(() => null);
+      }
+      pushToast(
+        minimizeToTrayOnClose
+          ? 'Closing the window will minimize CorePulse to the System Tray.'
+          : 'Closing the window will exit CorePulse completely.',
+        'info'
+      );
+    },
+    [pushToast]
+  );
+
+  const minimizeToTray = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.isDesktop) {
+      await desktop.minimizeToTray().catch(() => null);
+    } else {
+      pushToast(
+        'System Tray minimization is available in the Windows desktop build.',
+        'info'
+      );
+    }
+  }, [pushToast]);
+
+  const flushDnsCache = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.isDesktop) {
+      const res = await desktop.flushDns().catch(() => ({ ok: false, error: 'IPC error' }));
+      if (res.ok) {
+        pushToast('Windows DNS resolver cache flushed.', 'success');
+      } else {
+        pushToast(res.error || 'Could not flush Windows DNS resolver cache.', 'warning');
+      }
+    } else {
+      pushToast('Sample preview: ipconfig /flushdns executes in the Windows desktop app.', 'info');
+    }
+  }, [pushToast]);
+
+  // Two-way live sync with Windows System Tray context menu actions
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.isDesktop) return;
+
+    const unsubState = desktop.onProfileStateChanged((event) => {
+      if (event.source !== 'tray') return;
+      if (event.kind === 'tray-prefs' && event.trayPrefs) {
+        setTrayPrefs(event.trayPrefs);
+        return;
+      }
+      if (event.kind === 'dns-flushed') {
+        pushToast(
+          event.result.ok
+            ? 'DNS cache flushed from System Tray.'
+            : event.result.error || 'DNS flush from System Tray failed.',
+          event.result.ok ? 'success' : 'warning'
+        );
+        return;
+      }
+      if (event.kind === 'profile-applied') {
+        const res = event.result;
+        if (res.currentState) {
+          setProfileSystemState(res.currentState);
+          setActiveProfileLabel(res.currentState.powerSchemeName || null);
+        }
+        if (res.baseline !== undefined) setProfileBaseline(res.baseline);
+        if (res.activeProfileId !== undefined) setActiveProfile(res.activeProfileId);
+        if (res.customLevers) setCustomProfileLevers(mergeCustomLevers(res.customLevers));
+        setLastProfileReport({
+          ok: res.ok,
+          status: res.status,
+          kind: 'profile',
+          profileId: res.profileId,
+          title: res.profileTitle || 'Optimization Profile',
+          appliedCount: res.appliedCount ?? 0,
+          failedCount: res.failedCount ?? 0,
+          skippedCount: res.skippedCount ?? 0,
+          steps: Array.isArray(res.steps) ? res.steps : [],
+          timestamp: nowStamp(),
+          error: res.error,
+        });
+        return;
+      }
+      if (event.kind === 'baseline-restored') {
+        const res = event.result;
+        if (res.currentState) {
+          setProfileSystemState(res.currentState);
+          setActiveProfileLabel(res.currentState.powerSchemeName || null);
+        }
+        if (res.baseline !== undefined) setProfileBaseline(res.baseline);
+        if (res.activeProfileId !== undefined) setActiveProfile(res.activeProfileId);
+        setLastProfileReport({
+          ok: res.ok,
+          status: res.status,
+          kind: 'baseline',
+          profileId: null,
+          title: 'Original Windows Baseline',
+          appliedCount: res.appliedCount ?? 0,
+          failedCount: res.failedCount ?? 0,
+          skippedCount: res.skippedCount ?? 0,
+          steps: Array.isArray(res.steps) ? res.steps : [],
+          timestamp: nowStamp(),
+          error: res.error,
+        });
+      }
+    });
+
+    const unsubNav = desktop.onTrayNavigate((event) => {
+      if (event.section) {
+        setActiveSection(event.section);
+      }
+      if (event.triggerScan) {
+        startScan();
+      }
+    });
+
+    return () => {
+      unsubState();
+      unsubNav();
+    };
+  }, [pushToast, startScan]);
 
   // Fix 9: Startup toggle via StartupApproved\Run — await IPC before updating UI
   const toggleStartupApp = useCallback(
@@ -1266,14 +1852,33 @@ export function usePerformanceStore() {
         );
         pushToast(`Restored startup state for ${appName}.`, 'success');
       } else if (entry.kind === 'power-profile' && entry.payload) {
-        const prevProfileId = entry.payload.previousProfile as PerformanceProfileId;
+        const prevProfileId = entry.payload.previousProfile as PerformanceProfileId | null;
+        if (!prevProfileId) {
+          if (profileBaseline) {
+            await restoreProfileBaseline();
+            setUndoLog((prev) =>
+              prev.map((e) => (e.id === entryId ? { ...e, undone: true } : e))
+            );
+          } else {
+            pushToast('Original baseline has already been restored.', 'info');
+          }
+          return;
+        }
+
         const meta = PERFORMANCE_PROFILES.find((p) => p.id === prevProfileId);
         if (!meta) return;
 
         if (desktop?.isDesktop) {
-          const res = await desktop.applyPowerProfile(meta.desktopId);
-          if (!res.ok) {
-            pushToast(res.error || 'Could not restore previous Windows power plan.', 'warning');
+          const res = await desktop.applyOptimizationProfile({
+            profileId: prevProfileId,
+            levers: customProfileLevers[prevProfileId] || meta.defaultLevers,
+          });
+          if (res.currentState) {
+            setProfileSystemState(res.currentState);
+            setActiveProfileLabel(res.currentState.powerSchemeName || null);
+          }
+          if (!res.ok && res.status !== 'partial') {
+            pushToast(res.error || 'Could not restore previous profile.', 'warning');
             return;
           }
         }
@@ -1282,7 +1887,7 @@ export function usePerformanceStore() {
         setUndoLog((prev) =>
           prev.map((e) => (e.id === entryId ? { ...e, undone: true } : e))
         );
-        pushToast(`Restored power profile to ${meta.title}.`, 'success');
+        pushToast(`Restored profile to ${meta.title}.`, 'success');
       } else if (entry.kind === 'run-key-removed' && entry.payload) {
         const name = String(entry.payload.name || '');
         const command = String(entry.payload.command || '');
@@ -1301,7 +1906,7 @@ export function usePerformanceStore() {
         pushToast(`Restored HKCU\\Run entry "${name}".`, 'success');
       }
     },
-    [pushToast, undoLog]
+    [customProfileLevers, profileBaseline, pushToast, restoreProfileBaseline, undoLog]
   );
 
   const clearUndoLog = useCallback(() => {
@@ -1653,7 +2258,22 @@ export function usePerformanceStore() {
     activeProfile,
     activeProfileLabel,
     profileApplying,
+    profileBaselineRestoring,
+    profileStateRefreshing,
+    profileSystemState,
+    profileBaseline,
+    customProfileLevers,
+    lastProfileReport,
+    dismissLastProfileReport: () => setLastProfileReport(null),
+    trayPrefs,
     applyPerformanceProfile,
+    restoreProfileBaseline,
+    refreshProfileSystemState,
+    updateProfileLevers,
+    resetProfileLevers,
+    updateTrayPrefs,
+    minimizeToTray,
+    flushDnsCache,
     batteryReport,
     batteryLoading,
     refreshBatteryHealth,

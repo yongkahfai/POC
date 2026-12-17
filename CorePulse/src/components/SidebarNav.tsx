@@ -45,7 +45,7 @@ const NAV_ITEMS: Array<{
   {
     id: 'profiles',
     label: 'Performance Profiles',
-    subtitle: 'Gaming · Work · Battery',
+    subtitle: '6 Activity Modes & Tray',
     icon: Sliders,
   },
   {
@@ -75,9 +75,12 @@ const NAV_ITEMS: Array<{
 ];
 
 const PROFILE_LABEL: Record<PerformanceProfileId, string> = {
-  gaming: 'Gaming',
   work: 'Work',
-  battery: 'Saver',
+  gaming: 'Gaming',
+  movie: 'Movie',
+  design: 'Design',
+  coding: 'Coding',
+  battery: 'Battery',
 };
 
 export function SidebarNav({

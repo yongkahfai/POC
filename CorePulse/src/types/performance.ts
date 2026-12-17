@@ -120,15 +120,96 @@ export interface ScanHistoryEntry {
   mode: 'Manual' | 'Scheduled';
 }
 
-export type PerformanceProfileId = 'gaming' | 'work' | 'battery';
+export type PerformanceProfileId =
+  | 'work'
+  | 'gaming'
+  | 'movie'
+  | 'design'
+  | 'coding'
+  | 'battery';
+
+export type PowerPlanTarget = 'balanced' | 'high-performance' | 'power-saver';
+
+export interface OptimizationLevers {
+  powerPlan: {
+    enabled: boolean;
+    target: PowerPlanTarget;
+  };
+  displaySleep: {
+    enabled: boolean;
+    monitorAcMin: number;
+    standbyAcMin: number;
+    monitorDcMin: number;
+    standbyDcMin: number;
+  };
+  gameMode: {
+    enabled: boolean;
+    value: boolean;
+  };
+  transparency: {
+    enabled: boolean;
+    value: boolean;
+  };
+  flushDns: {
+    enabled: boolean;
+  };
+}
+
+export interface RegDwordSnapshot {
+  exists: boolean;
+  value: 0 | 1 | null;
+}
+
+export interface ProfileSystemState {
+  ok: boolean;
+  capturedAt: string;
+  powerSchemeGuid: string | null;
+  powerSchemeName: string | null;
+  powerTarget: PowerPlanTarget | 'custom' | null;
+  timeouts: {
+    monitorAcMin: number | null;
+    standbyAcMin: number | null;
+    monitorDcMin: number | null;
+    standbyDcMin: number | null;
+  };
+  gameMode: RegDwordSnapshot;
+  transparency: RegDwordSnapshot;
+  error?: string | null;
+}
+
+export interface ProfileLeverStepResult {
+  lever: 'powerPlan' | 'displaySleep' | 'gameMode' | 'transparency' | 'flushDns';
+  label: string;
+  status: 'applied' | 'skipped' | 'failed';
+  detail: string;
+  reversible: boolean;
+}
+
+export interface ProfileExecutionReport {
+  ok: boolean;
+  status: 'applied' | 'partial' | 'failed' | 'noop';
+  kind: 'profile' | 'baseline';
+  profileId?: PerformanceProfileId | null;
+  title: string;
+  appliedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  steps: ProfileLeverStepResult[];
+  timestamp: string;
+  error?: string | null;
+}
+
+export interface TrayPreferences {
+  minimizeToTrayOnClose: boolean;
+}
 
 export interface PerformanceProfile {
   id: PerformanceProfileId;
-  desktopId: 'gaming-boost' | 'balanced' | 'silent-battery';
   title: string;
+  shortLabel: string;
   tagline: string;
-  windowsPlan: string;
-  actions: string[];
+  iconKey: 'briefcase' | 'gamepad' | 'film' | 'palette' | 'terminal' | 'battery';
+  defaultLevers: OptimizationLevers;
 }
 
 export interface BatteryHealthReport {

@@ -1,10 +1,85 @@
 import {
   DiagnosticFinding,
   ModuleCheckStatus,
+  OptimizationLevers,
+  PerformanceProfileId,
+  ProfileLeverStepResult,
+  ProfileSystemState,
   ScanSchedule,
   ScheduledScanHistoryEntry,
   StartupApp,
+  TrayPreferences,
+  WorkspaceSection,
 } from './performance';
+
+export interface DesktopProfileWorkspaceState {
+  ok: boolean;
+  currentState: ProfileSystemState;
+  activeProfileId: PerformanceProfileId | null;
+  customLevers: Record<PerformanceProfileId, OptimizationLevers>;
+  baseline: ProfileSystemState | null;
+  trayPrefs: TrayPreferences;
+}
+
+export interface DesktopProfileApplyResult {
+  ok: boolean;
+  busy?: boolean;
+  status: 'applied' | 'partial' | 'failed' | 'noop';
+  profileId: PerformanceProfileId | null;
+  profileTitle?: string;
+  appliedCount?: number;
+  failedCount?: number;
+  skippedCount?: number;
+  steps: ProfileLeverStepResult[];
+  currentState?: ProfileSystemState;
+  baseline?: ProfileSystemState | null;
+  activeProfileId?: PerformanceProfileId | null;
+  customLevers?: Record<PerformanceProfileId, OptimizationLevers>;
+  source?: 'ui' | 'tray';
+  error?: string | null;
+}
+
+export interface DesktopBaselineRestoreResult {
+  ok: boolean;
+  busy?: boolean;
+  status: 'applied' | 'partial' | 'failed' | 'noop';
+  appliedCount?: number;
+  failedCount?: number;
+  skippedCount?: number;
+  steps: ProfileLeverStepResult[];
+  currentState?: ProfileSystemState;
+  baseline?: ProfileSystemState | null;
+  activeProfileId?: PerformanceProfileId | null;
+  source?: 'ui' | 'tray';
+  error?: string | null;
+}
+
+export type DesktopProfileStateChangedEvent =
+  | {
+      source: 'ui' | 'tray';
+      kind: 'profile-applied';
+      result: DesktopProfileApplyResult;
+    }
+  | {
+      source: 'ui' | 'tray';
+      kind: 'baseline-restored';
+      result: DesktopBaselineRestoreResult;
+    }
+  | {
+      source: 'ui' | 'tray';
+      kind: 'dns-flushed';
+      result: { ok: boolean; error?: string | null; source?: 'ui' | 'tray' };
+    }
+  | {
+      source: 'ui' | 'tray';
+      kind: 'tray-prefs';
+      trayPrefs: TrayPreferences;
+    };
+
+export interface DesktopTrayNavigateEvent {
+  section: WorkspaceSection;
+  triggerScan?: boolean;
+}
 
 export interface DesktopScanResult {
   ok: boolean;
@@ -159,6 +234,38 @@ export interface CorePulseDesktopBridge {
     dnsFlushed?: boolean;
     error?: string | null;
   }>;
+  getProfileWorkspaceState: () => Promise<DesktopProfileWorkspaceState>;
+  applyOptimizationProfile: (payload: {
+    profileId: PerformanceProfileId;
+    levers?: OptimizationLevers;
+  }) => Promise<DesktopProfileApplyResult>;
+  restoreProfileBaseline: () => Promise<DesktopBaselineRestoreResult>;
+  saveProfileLevers: (payload: {
+    profileId: PerformanceProfileId;
+    levers: OptimizationLevers;
+  }) => Promise<{
+    ok: boolean;
+    profileId?: PerformanceProfileId;
+    levers?: OptimizationLevers;
+    customLevers?: Record<PerformanceProfileId, OptimizationLevers>;
+    error?: string;
+  }>;
+  resetProfileLevers: (payload: {
+    profileId: PerformanceProfileId;
+  }) => Promise<{
+    ok: boolean;
+    profileId?: PerformanceProfileId;
+    levers?: OptimizationLevers;
+    customLevers?: Record<PerformanceProfileId, OptimizationLevers>;
+    error?: string;
+  }>;
+  setTrayPrefs: (payload: {
+    minimizeToTrayOnClose: boolean;
+  }) => Promise<{ ok: boolean; trayPrefs: TrayPreferences }>;
+  minimizeToTray: () => Promise<{ ok: boolean }>;
+  flushDns: () => Promise<{ ok: boolean; error?: string | null }>;
+  onProfileStateChanged: (listener: (event: DesktopProfileStateChangedEvent) => void) => () => void;
+  onTrayNavigate: (listener: (event: DesktopTrayNavigateEvent) => void) => () => void;
   scanLargeFiles: (minSizeMB?: number) => Promise<DesktopLargeFilesResult>;
   trashFile: (filePath: string) => Promise<{
     ok: boolean;

@@ -23,6 +23,27 @@ contextBridge.exposeInMainWorld('corepulseDesktop', {
   getBatteryHealth: () => ipcRenderer.invoke('corepulse:get-battery-health'),
   getPowerProfile: () => ipcRenderer.invoke('corepulse:get-power-profile'),
   applyPowerProfile: (profileId) => ipcRenderer.invoke('corepulse:apply-power-profile', profileId),
+  getProfileWorkspaceState: () => ipcRenderer.invoke('corepulse:get-profile-workspace-state'),
+  applyOptimizationProfile: (payload) =>
+    ipcRenderer.invoke('corepulse:apply-optimization-profile', payload),
+  restoreProfileBaseline: () => ipcRenderer.invoke('corepulse:restore-profile-baseline'),
+  saveProfileLevers: (payload) => ipcRenderer.invoke('corepulse:save-profile-levers', payload),
+  resetProfileLevers: (payload) => ipcRenderer.invoke('corepulse:reset-profile-levers', payload),
+  setTrayPrefs: (payload) => ipcRenderer.invoke('corepulse:set-tray-prefs', payload),
+  minimizeToTray: () => ipcRenderer.invoke('corepulse:minimize-to-tray'),
+  flushDns: () => ipcRenderer.invoke('corepulse:flush-dns'),
+  onProfileStateChanged: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, payload) => listener(payload);
+    ipcRenderer.on('corepulse:profile-state-changed', wrapped);
+    return () => ipcRenderer.removeListener('corepulse:profile-state-changed', wrapped);
+  },
+  onTrayNavigate: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, payload) => listener(payload);
+    ipcRenderer.on('corepulse:tray-navigate', wrapped);
+    return () => ipcRenderer.removeListener('corepulse:tray-navigate', wrapped);
+  },
   scanLargeFiles: (minSizeMB) => ipcRenderer.invoke('corepulse:scan-large-files', minSizeMB),
   trashFile: (filePath) => ipcRenderer.invoke('corepulse:trash-file', filePath),
   showInFolder: (filePath) => ipcRenderer.invoke('corepulse:show-in-folder', filePath),

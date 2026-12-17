@@ -1019,10 +1019,382 @@ function verifyRealPathInsideRoot(candidatePath, rootDir, options = {}) {
   return { ok: true, reason: 'verified', missing: false };
 }
 
+// ============================================================================
+// Activity Optimization Profiles & System Tray Rules
+// ============================================================================
+
+const POWER_PLAN_GUIDS = {
+  balanced: '381b4222-f694-41f0-9685-ff5bb260df2e',
+  'high-performance': '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',
+  'power-saver': 'a1841308-3541-4fab-bc81-f71556f20b4a',
+};
+
+const GUID_TO_POWER_TARGET = {
+  '381b4222-f694-41f0-9685-ff5bb260df2e': 'balanced',
+  '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c': 'high-performance',
+  'a1841308-3541-4fab-bc81-f71556f20b4a': 'power-saver',
+};
+
+const PROFILE_IDS = ['work', 'gaming', 'movie', 'design', 'coding', 'battery'];
+
+const PROFILE_META = {
+  work: { id: 'work', title: 'Balanced Work', shortLabel: 'Work' },
+  gaming: { id: 'gaming', title: 'Gaming Boost', shortLabel: 'Gaming' },
+  movie: { id: 'movie', title: 'Cinema / Movie', shortLabel: 'Movie' },
+  design: { id: 'design', title: 'Graphic Design', shortLabel: 'Design' },
+  coding: { id: 'coding', title: 'Deep Coding', shortLabel: 'Coding' },
+  battery: { id: 'battery', title: 'Battery Saver', shortLabel: 'Battery' },
+};
+
+const DEFAULT_PROFILE_LEVERS = {
+  work: {
+    powerPlan: { enabled: true, target: 'balanced' },
+    displaySleep: { enabled: true, monitorAcMin: 15, standbyAcMin: 30, monitorDcMin: 5, standbyDcMin: 15 },
+    gameMode: { enabled: true, value: false },
+    transparency: { enabled: true, value: true },
+    flushDns: { enabled: false },
+  },
+  gaming: {
+    powerPlan: { enabled: true, target: 'high-performance' },
+    displaySleep: { enabled: true, monitorAcMin: 30, standbyAcMin: 0, monitorDcMin: 10, standbyDcMin: 20 },
+    gameMode: { enabled: true, value: true },
+    transparency: { enabled: true, value: false },
+    flushDns: { enabled: true },
+  },
+  movie: {
+    powerPlan: { enabled: true, target: 'balanced' },
+    displaySleep: { enabled: true, monitorAcMin: 0, standbyAcMin: 0, monitorDcMin: 0, standbyDcMin: 0 },
+    gameMode: { enabled: true, value: false },
+    transparency: { enabled: true, value: true },
+    flushDns: { enabled: false },
+  },
+  design: {
+    powerPlan: { enabled: true, target: 'high-performance' },
+    displaySleep: { enabled: true, monitorAcMin: 30, standbyAcMin: 0, monitorDcMin: 10, standbyDcMin: 30 },
+    gameMode: { enabled: true, value: false },
+    transparency: { enabled: true, value: false },
+    flushDns: { enabled: false },
+  },
+  coding: {
+    powerPlan: { enabled: true, target: 'high-performance' },
+    displaySleep: { enabled: true, monitorAcMin: 30, standbyAcMin: 60, monitorDcMin: 10, standbyDcMin: 20 },
+    gameMode: { enabled: true, value: false },
+    transparency: { enabled: true, value: false },
+    flushDns: { enabled: true },
+  },
+  battery: {
+    powerPlan: { enabled: true, target: 'power-saver' },
+    displaySleep: { enabled: true, monitorAcMin: 3, standbyAcMin: 10, monitorDcMin: 2, standbyDcMin: 5 },
+    gameMode: { enabled: true, value: false },
+    transparency: { enabled: true, value: false },
+    flushDns: { enabled: false },
+  },
+};
+
+const VALID_POWER_TARGETS = new Set(['balanced', 'high-performance', 'power-saver']);
+const POWER_GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidProfileId(profileId) {
+  return typeof profileId === 'string' && Object.prototype.hasOwnProperty.call(DEFAULT_PROFILE_LEVERS, profileId);
+}
+
+function isValidPowerGuid(guid) {
+  return typeof guid === 'string' && POWER_GUID_REGEX.test(guid.trim());
+}
+
+function clampTimeoutMinutes(value, fallback = 0) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(480, Math.round(num)));
+}
+
+function cloneDefaultLevers(profileId) {
+  const base = DEFAULT_PROFILE_LEVERS[isValidProfileId(profileId) ? profileId : 'work'];
+  return {
+    powerPlan: { ...base.powerPlan },
+    displaySleep: { ...base.displaySleep },
+    gameMode: { ...base.gameMode },
+    transparency: { ...base.transparency },
+    flushDns: { ...base.flushDns },
+  };
+}
+
+/**
+ * Merge and strictly sanitize user-supplied optimization levers against preset defaults.
+ */
+function sanitizeProfileLevers(profileId, candidate) {
+  const defaults = cloneDefaultLevers(profileId);
+  if (!candidate || typeof candidate !== 'object') {
+    return defaults;
+  }
+
+  const pp = candidate.powerPlan && typeof candidate.powerPlan === 'object' ? candidate.powerPlan : {};
+  const ds = candidate.displaySleep && typeof candidate.displaySleep === 'object' ? candidate.displaySleep : {};
+  const gm = candidate.gameMode && typeof candidate.gameMode === 'object' ? candidate.gameMode : {};
+  const tr = candidate.transparency && typeof candidate.transparency === 'object' ? candidate.transparency : {};
+  const dns = candidate.flushDns && typeof candidate.flushDns === 'object' ? candidate.flushDns : {};
+
+  return {
+    powerPlan: {
+      enabled: typeof pp.enabled === 'boolean' ? pp.enabled : defaults.powerPlan.enabled,
+      target: VALID_POWER_TARGETS.has(pp.target) ? pp.target : defaults.powerPlan.target,
+    },
+    displaySleep: {
+      enabled: typeof ds.enabled === 'boolean' ? ds.enabled : defaults.displaySleep.enabled,
+      monitorAcMin: clampTimeoutMinutes(ds.monitorAcMin, defaults.displaySleep.monitorAcMin),
+      standbyAcMin: clampTimeoutMinutes(ds.standbyAcMin, defaults.displaySleep.standbyAcMin),
+      monitorDcMin: clampTimeoutMinutes(ds.monitorDcMin, defaults.displaySleep.monitorDcMin),
+      standbyDcMin: clampTimeoutMinutes(ds.standbyDcMin, defaults.displaySleep.standbyDcMin),
+    },
+    gameMode: {
+      enabled: typeof gm.enabled === 'boolean' ? gm.enabled : defaults.gameMode.enabled,
+      value: typeof gm.value === 'boolean' ? gm.value : defaults.gameMode.value,
+    },
+    transparency: {
+      enabled: typeof tr.enabled === 'boolean' ? tr.enabled : defaults.transparency.enabled,
+      value: typeof tr.value === 'boolean' ? tr.value : defaults.transparency.value,
+    },
+    flushDns: {
+      enabled: typeof dns.enabled === 'boolean' ? dns.enabled : defaults.flushDns.enabled,
+    },
+  };
+}
+
+/**
+ * Parse `powercfg /getactivescheme` output cleanly.
+ */
+function parsePowercfgActiveScheme(stdout) {
+  const text = String(stdout || '');
+  const guidMatch = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(text);
+  if (!guidMatch) {
+    return { guid: null, name: null, target: null };
+  }
+  const guid = guidMatch[1].toLowerCase();
+  const nameMatch = /\(([^)]+)\)/.exec(text);
+  const name = nameMatch && nameMatch[1] ? nameMatch[1].trim() : null;
+  const target = GUID_TO_POWER_TARGET[guid] || 'custom';
+  return { guid, name, target };
+}
+
+/**
+ * Parse `powercfg /q SCHEME_CURRENT SUB_VIDEO VIDEOIDLE` (or SUB_SLEEP STANDBYIDLE)
+ * into AC and DC timeout minutes (hex seconds -> rounded integer minutes).
+ */
+function parsePowercfgTimeoutOutput(stdout) {
+  const text = String(stdout || '');
+  if (!text.trim()) {
+    return { acMin: null, dcMin: null };
+  }
+
+  let acHex = null;
+  let dcHex = null;
+
+  const acLabelMatch = /AC[^:\r\n]*:\s*0x([0-9a-f]+)/i.exec(text);
+  const dcLabelMatch = /DC[^:\r\n]*:\s*0x([0-9a-f]+)/i.exec(text);
+  if (acLabelMatch) acHex = acLabelMatch[1];
+  if (dcLabelMatch) dcHex = dcLabelMatch[1];
+
+  // Fallback for non-English Windows locales: take the last two 8-digit hex setting lines
+  if (!acHex || !dcHex) {
+    const lines = text.split(/\r?\n/);
+    const settingHexes = [];
+    for (const line of lines) {
+      const m = /:\s*0x([0-9a-f]{8})\s*$/i.exec(line.trim());
+      if (m) settingHexes.push(m[1]);
+    }
+    if (settingHexes.length >= 2) {
+      if (!acHex) acHex = settingHexes[settingHexes.length - 2];
+      if (!dcHex) dcHex = settingHexes[settingHexes.length - 1];
+    }
+  }
+
+  const hexToMin = (hex) => {
+    if (!hex) return null;
+    const seconds = Number.parseInt(hex, 16);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    if (seconds === 0) return 0;
+    return clampTimeoutMinutes(Math.round(seconds / 60), 0);
+  };
+
+  return {
+    acMin: hexToMin(acHex),
+    dcMin: hexToMin(dcHex),
+  };
+}
+
+/**
+ * Parse `reg query <key> /v <valueName>` output into a lossless HKCU DWORD snapshot.
+ */
+function parseRegDwordOutput(stdout, valueName) {
+  const text = String(stdout || '');
+  const escaped = String(valueName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`${escaped}\\s+REG_DWORD\\s+0x([0-9a-f]+)`, 'i');
+  const match = pattern.exec(text);
+  if (!match) {
+    return { exists: false, value: null };
+  }
+  const parsed = Number.parseInt(match[1], 16);
+  if (!Number.isFinite(parsed)) {
+    return { exists: false, value: null };
+  }
+  return {
+    exists: true,
+    value: parsed === 0 ? 0 : 1,
+  };
+}
+
+/**
+ * Aggregate per-lever profile execution steps honestly.
+ * ok is true ONLY when at least one lever succeeded and zero levers failed.
+ */
+function evaluateProfileApplyOutcome(steps) {
+  const list = Array.isArray(steps) ? steps : [];
+  let appliedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+
+  for (const step of list) {
+    if (!step) continue;
+    if (step.status === 'applied') appliedCount += 1;
+    else if (step.status === 'failed') failedCount += 1;
+    else if (step.status === 'skipped') skippedCount += 1;
+  }
+
+  if (appliedCount === 0 && failedCount === 0) {
+    return { ok: false, status: 'noop', appliedCount, failedCount, skippedCount };
+  }
+  if (failedCount === 0) {
+    return { ok: true, status: 'applied', appliedCount, failedCount, skippedCount };
+  }
+  if (appliedCount > 0) {
+    return { ok: false, status: 'partial', appliedCount, failedCount, skippedCount };
+  }
+  return { ok: false, status: 'failed', appliedCount, failedCount, skippedCount };
+}
+
+/**
+ * Build an ordered, lossless list of Windows restoration operations from a baseline snapshot.
+ * Switches back to the original power scheme GUID FIRST before restoring AC/DC timeouts on it.
+ * Never fabricates defaults for missing/null measurements.
+ */
+function planBaselineRestoreSteps(baseline) {
+  if (!baseline || typeof baseline !== 'object') {
+    return [];
+  }
+
+  const ops = [];
+
+  if (isValidPowerGuid(baseline.powerSchemeGuid)) {
+    ops.push({
+      kind: 'power-guid',
+      lever: 'powerPlan',
+      label: 'Restore Power Plan',
+      guid: baseline.powerSchemeGuid.trim().toLowerCase(),
+      name: baseline.powerSchemeName || 'Original Power Plan',
+    });
+  }
+
+  const t = baseline.timeouts && typeof baseline.timeouts === 'object' ? baseline.timeouts : {};
+  const timeoutFields = [
+    { key: 'monitorAcMin', setting: 'monitor-timeout-ac', label: 'Display Timeout (AC)' },
+    { key: 'standbyAcMin', setting: 'standby-timeout-ac', label: 'Sleep Timeout (AC)' },
+    { key: 'monitorDcMin', setting: 'monitor-timeout-dc', label: 'Display Timeout (DC)' },
+    { key: 'standbyDcMin', setting: 'standby-timeout-dc', label: 'Sleep Timeout (DC)' },
+  ];
+
+  for (const field of timeoutFields) {
+    const raw = t[field.key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 480) {
+      ops.push({
+        kind: 'power-timeout',
+        lever: 'displaySleep',
+        setting: field.setting,
+        minutes: Math.round(raw),
+        label: field.label,
+      });
+    }
+  }
+
+  const regFields = [
+    {
+      key: 'gameMode',
+      lever: 'gameMode',
+      label: 'Windows Game Mode',
+      regPath: 'HKCU\\Software\\Microsoft\\GameBar',
+      valueName: 'AutoGameModeEnabled',
+    },
+    {
+      key: 'transparency',
+      lever: 'transparency',
+      label: 'Visual Transparency',
+      regPath: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize',
+      valueName: 'EnableTransparency',
+    },
+  ];
+
+  for (const field of regFields) {
+    const snap = baseline[field.key];
+    if (!snap || typeof snap !== 'object' || typeof snap.exists !== 'boolean') {
+      continue;
+    }
+    if (snap.exists && (snap.value === 0 || snap.value === 1)) {
+      ops.push({
+        kind: 'reg-dword-set',
+        lever: field.lever,
+        label: field.label,
+        regPath: field.regPath,
+        valueName: field.valueName,
+        value: snap.value,
+      });
+    } else if (!snap.exists) {
+      ops.push({
+        kind: 'reg-dword-delete',
+        lever: field.lever,
+        label: field.label,
+        regPath: field.regPath,
+        valueName: field.valueName,
+      });
+    }
+  }
+
+  return ops;
+}
+
+/**
+ * Determine whether closing the main window should hide to the Windows System Tray.
+ */
+function shouldHideWindowOnClose(minimizeToTrayOnClose, isQuitting) {
+  return !Boolean(isQuitting) && Boolean(minimizeToTrayOnClose);
+}
+
+/**
+ * Build a concise tray tooltip reflecting active profile, busy state, or baseline.
+ */
+function buildTrayTooltip(state = {}) {
+  if (state.busyProfileId && isValidProfileId(state.busyProfileId)) {
+    return `CorePulse · Applying ${PROFILE_META[state.busyProfileId].title}...`;
+  }
+  if (state.restoringBaseline) {
+    return 'CorePulse · Restoring Original Baseline...';
+  }
+  if (state.activeProfileId && isValidProfileId(state.activeProfileId)) {
+    return `CorePulse · Active: ${PROFILE_META[state.activeProfileId].title}`;
+  }
+  if (state.activePowerName) {
+    return `CorePulse · ${state.activePowerName}`;
+  }
+  return 'CorePulse Smart Performance';
+}
+
 module.exports = {
   PROTECTED_PROCESS_NAMES,
   UNSCANNED_MODULE_IDS,
   MODULE_CATEGORY_MAP,
+  POWER_PLAN_GUIDS,
+  GUID_TO_POWER_TARGET,
+  PROFILE_IDS,
+  PROFILE_META,
+  DEFAULT_PROFILE_LEVERS,
   normalizeProcessName,
   isProtectedProcess,
   expandWindowsEnvVars,
@@ -1044,4 +1416,16 @@ module.exports = {
   isPathInsideRoot,
   verifySafeDirectoryRoot,
   verifyRealPathInsideRoot,
+  isValidProfileId,
+  isValidPowerGuid,
+  clampTimeoutMinutes,
+  cloneDefaultLevers,
+  sanitizeProfileLevers,
+  parsePowercfgActiveScheme,
+  parsePowercfgTimeoutOutput,
+  parseRegDwordOutput,
+  evaluateProfileApplyOutcome,
+  planBaselineRestoreSteps,
+  shouldHideWindowOnClose,
+  buildTrayTooltip,
 };

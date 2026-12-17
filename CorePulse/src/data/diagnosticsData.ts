@@ -200,42 +200,157 @@ export const INITIAL_SCHEDULE: ScanSchedule = {
 
 export const PERFORMANCE_PROFILES: PerformanceProfile[] = [
   {
-    id: 'gaming',
-    desktopId: 'gaming-boost',
-    title: 'Gaming Boost',
-    tagline: 'Switches Windows to High Performance and manually refreshes DNS.',
-    windowsPlan: 'Windows High Performance Plan',
-    actions: [
-      'Activates High Performance Windows power scheme via powercfg',
-      'Manually flushes local Windows DNS resolver cache (ipconfig /flushdns)',
-      'Reversible anytime from Startup & Undo',
-    ],
+    id: 'work',
+    title: 'Balanced Work',
+    shortLabel: 'Work',
+    tagline: 'Balanced responsiveness, quiet thermals, and standard display timeouts for daily office work.',
+    iconKey: 'briefcase',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'balanced' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 15,
+        standbyAcMin: 30,
+        monitorDcMin: 5,
+        standbyDcMin: 15,
+      },
+      gameMode: { enabled: true, value: false },
+      transparency: { enabled: true, value: true },
+      flushDns: { enabled: false },
+    },
   },
   {
-    id: 'work',
-    desktopId: 'balanced',
-    title: 'Balanced Work',
-    tagline: 'Recommended Windows default balancing responsiveness and acoustics.',
-    windowsPlan: 'Windows Balanced Plan',
-    actions: [
-      'Activates standard Windows Balanced power scheme',
-      'Allows dynamic CPU frequency scaling for quiet thermals',
-      'Does not alter DNS cache or network settings',
-    ],
+    id: 'gaming',
+    title: 'Gaming Boost',
+    shortLabel: 'Gaming',
+    tagline: 'High Performance power, Windows Game Mode enabled, transparency off, and fresh DNS.',
+    iconKey: 'gamepad',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'high-performance' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 30,
+        standbyAcMin: 0,
+        monitorDcMin: 10,
+        standbyDcMin: 20,
+      },
+      gameMode: { enabled: true, value: true },
+      transparency: { enabled: true, value: false },
+      flushDns: { enabled: true },
+    },
+  },
+  {
+    id: 'movie',
+    title: 'Cinema / Movie',
+    shortLabel: 'Movie',
+    tagline: 'Keeps display and PC awake while watching full-length films without fan noise spikes.',
+    iconKey: 'film',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'balanced' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 0,
+        standbyAcMin: 0,
+        monitorDcMin: 0,
+        standbyDcMin: 0,
+      },
+      gameMode: { enabled: true, value: false },
+      transparency: { enabled: true, value: true },
+      flushDns: { enabled: false },
+    },
+  },
+  {
+    id: 'design',
+    title: 'Graphic Design',
+    shortLabel: 'Design',
+    tagline: 'Sustained High Performance CPU clocks without sleep interruptions during renders or exports.',
+    iconKey: 'palette',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'high-performance' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 30,
+        standbyAcMin: 0,
+        monitorDcMin: 10,
+        standbyDcMin: 30,
+      },
+      gameMode: { enabled: true, value: false },
+      transparency: { enabled: true, value: false },
+      flushDns: { enabled: false },
+    },
+  },
+  {
+    id: 'coding',
+    title: 'Deep Coding',
+    shortLabel: 'Coding',
+    tagline: 'Fast builds and crisp non-transparent windows with fresh local DNS resolution.',
+    iconKey: 'terminal',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'high-performance' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 30,
+        standbyAcMin: 60,
+        monitorDcMin: 10,
+        standbyDcMin: 20,
+      },
+      gameMode: { enabled: true, value: false },
+      transparency: { enabled: true, value: false },
+      flushDns: { enabled: true },
+    },
   },
   {
     id: 'battery',
-    desktopId: 'silent-battery',
     title: 'Battery Saver',
-    tagline: 'Reduces background power draw to stretch laptop battery runtime.',
-    windowsPlan: 'Windows Power Saver Plan',
-    actions: [
-      'Activates Windows Power Saver power scheme',
-      'Throttles idle processor boost states to lower heat',
-      'Recommended when traveling away from AC power',
-    ],
+    shortLabel: 'Battery',
+    tagline: 'Power Saver plan, short screen timeouts, and transparency off to stretch runtime away from AC.',
+    iconKey: 'battery',
+    defaultLevers: {
+      powerPlan: { enabled: true, target: 'power-saver' },
+      displaySleep: {
+        enabled: true,
+        monitorAcMin: 3,
+        standbyAcMin: 10,
+        monitorDcMin: 2,
+        standbyDcMin: 5,
+      },
+      gameMode: { enabled: true, value: false },
+      transparency: { enabled: true, value: false },
+      flushDns: { enabled: false },
+    },
   },
 ];
+
+export const DEFAULT_CUSTOM_LEVERS_MAP = PERFORMANCE_PROFILES.reduce(
+  (acc, profile) => {
+    acc[profile.id] = {
+      powerPlan: { ...profile.defaultLevers.powerPlan },
+      displaySleep: { ...profile.defaultLevers.displaySleep },
+      gameMode: { ...profile.defaultLevers.gameMode },
+      transparency: { ...profile.defaultLevers.transparency },
+      flushDns: { ...profile.defaultLevers.flushDns },
+    };
+    return acc;
+  },
+  {} as Record<PerformanceProfile['id'], PerformanceProfile['defaultLevers']>
+);
+
+export const SAMPLE_PROFILE_SYSTEM_STATE = {
+  ok: true,
+  capturedAt: '2026-12-17T08:00:00.000Z',
+  powerSchemeGuid: '381b4222-f694-41f0-9685-ff5bb260df2e',
+  powerSchemeName: 'Balanced (Sample Preview)',
+  powerTarget: 'balanced' as const,
+  timeouts: {
+    monitorAcMin: 15,
+    standbyAcMin: 30,
+    monitorDcMin: 5,
+    standbyDcMin: 15,
+  },
+  gameMode: { exists: true, value: 0 as const },
+  transparency: { exists: true, value: 1 as const },
+  error: null,
+};
 
 export const SAMPLE_BATTERY_REPORT: BatteryHealthReport = {
   present: true,

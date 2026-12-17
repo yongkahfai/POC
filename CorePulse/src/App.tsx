@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Info, Loader2, Menu, ShieldAlert } from 'lucide-react';
+import { ArrowDownToLine, Info, Loader2, Menu, ShieldAlert } from 'lucide-react';
 import { BatteryWorkspace } from './components/BatteryWorkspace';
 import { LiveMonitorWorkspace } from './components/LiveMonitorWorkspace';
 import {
@@ -23,7 +23,7 @@ const SECTION_TITLE: Record<WorkspaceSection, { title: string; subtitle: string 
   },
   profiles: {
     title: 'Performance Profiles',
-    subtitle: 'Switch Windows power plans with one-click reversal',
+    subtitle: 'Six customizable Windows activity profiles, one-click baseline restore, and tray switching',
   },
   battery: {
     title: 'Battery Health',
@@ -90,8 +90,21 @@ export default function App() {
               </div>
             </div>
 
-            <div className="hidden font-mono text-xs text-[#788395] sm:block shrink-0">
-              {store.hardwareSpec.hostname}
+            <div className="flex items-center gap-3 shrink-0">
+              {store.isDesktop && (
+                <button
+                  type="button"
+                  onClick={store.minimizeToTray}
+                  title="Minimize CorePulse to the Windows System Tray"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-[#171A21] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 transition-colors hover:bg-[#1E222B] hover:text-white"
+                >
+                  <ArrowDownToLine className="h-3.5 w-3.5 text-[#7DD3FC]" aria-hidden="true" />
+                  Tray
+                </button>
+              )}
+              <div className="hidden font-mono text-xs text-[#788395] sm:block shrink-0">
+                {store.hardwareSpec.hostname}
+              </div>
             </div>
           </div>
         </header>
@@ -171,10 +184,26 @@ export default function App() {
 
           {store.activeSection === 'profiles' && (
             <ProfilesWorkspace
+              isDesktop={store.isDesktop}
               activeProfile={store.activeProfile}
               activeProfileLabel={store.activeProfileLabel}
               profileApplying={store.profileApplying}
+              profileBaselineRestoring={store.profileBaselineRestoring}
+              profileStateRefreshing={store.profileStateRefreshing}
+              profileSystemState={store.profileSystemState}
+              profileBaseline={store.profileBaseline}
+              customProfileLevers={store.customProfileLevers}
+              lastProfileReport={store.lastProfileReport}
+              trayPrefs={store.trayPrefs}
               onApplyProfile={store.applyPerformanceProfile}
+              onRestoreBaseline={store.restoreProfileBaseline}
+              onRefreshState={store.refreshProfileSystemState}
+              onUpdateLevers={store.updateProfileLevers}
+              onResetLevers={store.resetProfileLevers}
+              onUpdateTrayPrefs={store.updateTrayPrefs}
+              onMinimizeToTray={store.minimizeToTray}
+              onFlushDns={store.flushDnsCache}
+              onDismissReport={store.dismissLastProfileReport}
             />
           )}
 
