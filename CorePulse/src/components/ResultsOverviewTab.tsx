@@ -276,6 +276,11 @@ export function ResultsOverviewTab({
                                 <div className="mt-0.5 text-xs text-[#94A3B8]">
                                   {finding.detail}
                                 </div>
+                                {finding.partialSummary && !finding.resolved && (
+                                  <div className="mt-1 font-mono text-[11px] text-[#F59E0B]">
+                                    Partially cleaned ({finding.partialSummary.removed.toLocaleString()} removed · {finding.partialSummary.skipped.toLocaleString()} locked/skipped)
+                                  </div>
+                                )}
                                 <div className="mt-1 font-mono text-[11px] text-[#64748B] truncate">
                                   {finding.location}
                                 </div>

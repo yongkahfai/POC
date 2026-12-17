@@ -17,8 +17,8 @@ Write-Host "3/4 Building production React bundle for Microsoft Store..." -Foregr
 $env:ELECTRON_BUILD = "true"
 npx vite build
 
-Write-Host "4/4 Building Microsoft Store AppX/MSIX package..." -ForegroundColor Cyan
-npx electron-builder --win appx --config electron-builder.yml
+Write-Host "4/4 Building Microsoft Store AppX/MSIX package (asInvoker for Store compliance)..." -ForegroundColor Cyan
+npx electron-builder --win appx --config electron-builder.yml -c.win.requestedExecutionLevel=asInvoker
 
 Write-Host ""
 Write-Host "Done! Your Microsoft Store package is ready in .\release:" -ForegroundColor Green

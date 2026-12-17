@@ -7,19 +7,20 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
-  UNSCANNED_MODULE_IDS,
   normalizeProcessName,
   isProtectedProcess,
   resolveRunCommandExecutable,
   computeSystemCpuPercent,
   computeProcessCpuPercent,
   evaluateRepairOutcome,
+  evaluateDiskCleanOutcome,
   buildTaskSchedulerXml,
   parseTaskSchedulerXml,
+  shouldRunOnCurrentPower,
   buildStartupApprovedBytes,
   isStartupApprovedEnabled,
   isAllowedNavigationUrl,
-  isPathInsideRoot,
+  verifyRealPathInsideRoot,
 } = require('./coreRules.cjs');
 
 const IS_WIN = process.platform === 'win32';
@@ -31,22 +32,25 @@ const POWER_GUIDS = {
   'power-saver': 'a1841308-3541-4fab-bc81-f71556f20b4a',
 };
 
-// Fix 10: Operation lock, monotonic scan IDs, cancellation set, and immutable per-scan snapshots
+// Runtime Windows elevation state (Administrator vs Standard User)
+let isRunningAsAdmin = false;
+
+// Operation lock, monotonic scan IDs, cancellation set, and immutable per-scan snapshots
 let activeOperation = 'idle'; // 'idle' | 'scanning' | 'repairing'
 let nextScanSeq = 1;
 let activeScanId = null;
 const cancelledScanIds = new Set();
-const scanSnapshots = new Map(); // scanId -> immutable snapshot
+const scanSnapshots = new Map();
 let latestScanId = null;
 
-// Fix 2: Telemetry monotonic sample sequence & per-PID CPU tracking
+// Telemetry monotonic sample sequence & per-PID CPU tracking
 let telemetrySampleSeq = 0;
 let lastProcessCpuSample = {
   timestampMs: 0,
-  byPid: new Map(), // pid -> { cpuSec, name }
+  byPid: new Map(),
 };
 
-// Latest Disk Analyzer enumerated paths (Fix 6: delete only disclosed files)
+// Latest Disk Analyzer enumerated paths
 const diskSnapshotByTarget = {
   'f-temp-win': { files: [], roots: [], capHit: false },
   'f-temp-shader': { files: [], roots: [], capHit: false },
@@ -93,6 +97,64 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Detect whether the current Windows process holds Administrator privileges.
+ */
+async function checkIsWindowsAdmin() {
+  if (!IS_WIN) return false;
+  const res = await runPowerShell(
+    `([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`,
+    8000
+  );
+  return res.ok && res.stdout.trim().toLowerCase() === 'true';
+}
+
+/**
+ * Trigger a Windows UAC elevation relaunch using ShellExecute "runas".
+ * Passes --elevation-attempted so a failed or denied prompt never loops.
+ */
+async function relaunchElevated() {
+  if (!IS_WIN) {
+    return { ok: false, error: 'Administrator elevation is only available on Windows.' };
+  }
+  const passArgs = process.argv
+    .slice(1)
+    .filter((arg) => arg !== '--elevation-attempted');
+  passArgs.push('--elevation-attempted');
+
+  const res = await runPowerShell(
+    `
+      try {
+        $argList = @()
+        if ($env:CP_RELAUNCH_ARGS) {
+          $argList = @(ConvertFrom-Json $env:CP_RELAUNCH_ARGS)
+        }
+        if ($argList.Count -gt 0) {
+          Start-Process -FilePath $env:CP_EXEC_PATH -ArgumentList $argList -Verb RunAs -ErrorAction Stop
+        } else {
+          Start-Process -FilePath $env:CP_EXEC_PATH -Verb RunAs -ErrorAction Stop
+        }
+        'OK'
+      } catch {
+        "ERR:$($_.Exception.Message)"
+      }
+    `,
+    15000,
+    {
+      CP_EXEC_PATH: process.execPath,
+      CP_RELAUNCH_ARGS: JSON.stringify(passArgs),
+    }
+  );
+
+  if (res.ok && res.stdout.includes('OK')) {
+    return { ok: true, error: null };
+  }
+  const errMsg = res.stdout?.startsWith('ERR:')
+    ? res.stdout.slice(4)
+    : res.stderr || res.error || 'Elevation was declined or cancelled.';
+  return { ok: false, error: errMsg };
+}
+
 function getBrowserCacheDirs() {
   const localAppData = process.env.LOCALAPPDATA || '';
   if (!localAppData) return [];
@@ -117,8 +179,8 @@ function getCrashDumpDirs() {
 }
 
 /**
- * Fix 6: Measure directory and record exact disclosed file paths (up to maxEntries).
- * Tracks capHit so UI can explicitly disclose when the file cap was reached.
+ * Measure directory and record exact disclosed file paths (up to maxEntries).
+ * Skips symlinks and verifies subdirectories stay canonically inside dirPath.
  */
 function measureDirectoryWithFiles(dirPath, maxEntries = MAX_SCAN_ENTRIES_PER_ROOT) {
   let bytes = 0;
@@ -152,9 +214,12 @@ function measureDirectoryWithFiles(dirPath, maxEntries = MAX_SCAN_ENTRIES_PER_RO
       try {
         if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) {
-          stack.push(fullPath);
+          const checkDir = verifyRealPathInsideRoot(fullPath, dirPath, { expectDirectory: true });
+          if (checkDir.ok) stack.push(fullPath);
         } else if (entry.isFile()) {
-          const stat = fs.statSync(fullPath);
+          const checkFile = verifyRealPathInsideRoot(fullPath, dirPath);
+          if (!checkFile.ok) continue;
+          const stat = fs.lstatSync(fullPath);
           bytes += stat.size;
           files += 1;
           filePaths.push(fullPath);
@@ -188,9 +253,9 @@ function measureDirectoriesWithFiles(dirs, maxEntriesPerRoot = MAX_SCAN_ENTRIES_
 }
 
 /**
- * Fix 6: Delete ONLY the exact enumerated file paths from the scan snapshot,
- * verifying each file still resides strictly inside one of the allowed root directories
- * and is not a symlink.
+ * Item 2 fix: Delete ONLY the exact enumerated file paths from the scan snapshot,
+ * verifying via realpath + intermediate-directory reparse-point checks that NO junction
+ * planted after the scan can redirect deletion outside the disclosed root.
  */
 function deleteEnumeratedFiles(filePaths, allowedRoots) {
   let freedBytes = 0;
@@ -201,11 +266,21 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
 
   for (const filePath of filePaths) {
     if (typeof filePath !== 'string' || !filePath) continue;
-    const insideAllowed = roots.some((root) => isPathInsideRoot(filePath, root));
-    if (!insideAllowed) {
+
+    let matchingRoot = null;
+    for (const root of roots) {
+      const check = verifyRealPathInsideRoot(filePath, root);
+      if (check.ok) {
+        matchingRoot = root;
+        break;
+      }
+    }
+
+    if (!matchingRoot) {
       skippedFiles += 1;
       continue;
     }
+
     try {
       const lstat = fs.lstatSync(filePath);
       if (lstat.isSymbolicLink() || !lstat.isFile()) {
@@ -222,10 +297,13 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
     }
   }
 
-  // Attempt best-effort removal of now-empty subdirectories strictly inside allowed roots
+  // Best-effort removal of now-empty subdirectories strictly verified inside allowed roots
   const sortedDirs = [...candidateDirs].sort((a, b) => b.length - a.length);
   for (const dir of sortedDirs) {
-    if (roots.some((root) => isPathInsideRoot(dir, root))) {
+    const verified = roots.some(
+      (root) => verifyRealPathInsideRoot(dir, root, { expectDirectory: true }).ok
+    );
+    if (verified) {
       try {
         fs.rmdirSync(dir);
       } catch {
@@ -235,6 +313,77 @@ function deleteEnumeratedFiles(filePaths, allowedRoots) {
   }
 
   return { freedBytes, removedFiles, skippedFiles };
+}
+
+/**
+ * Item 3 fix: Atomically re-measure the live Windows Recycle Bin right before emptying,
+ * execute Clear-RecycleBin -Force -ErrorAction Stop, verify remaining items === 0, and
+ * return actual live emptied counts/bytes (never stale scan-time snapshot bytes).
+ */
+async function emptyLiveRecycleBin() {
+  if (!IS_WIN) {
+    return { emptied: false, freedBytes: 0, removedCount: 0, error: 'Unsupported OS' };
+  }
+  const res = await runPowerShell(`
+    try {
+      $shell = New-Object -ComObject Shell.Application
+      $bin = $shell.NameSpace(10)
+      $beforeItems = @($bin.Items())
+      $beforeCount = $beforeItems.Count
+      $beforeBytes = [int64]0
+      foreach ($it in $beforeItems) { $beforeBytes += [int64]$it.Size }
+
+      if ($beforeCount -gt 0) {
+        Clear-RecycleBin -Force -ErrorAction Stop
+      }
+
+      $afterItems = @($shell.NameSpace(10).Items())
+      $afterCount = $afterItems.Count
+      $emptied = ($afterCount -eq 0)
+
+      @{
+        emptied = $emptied
+        beforeCount = $beforeCount
+        beforeBytes = $beforeBytes
+        afterCount = $afterCount
+      } | ConvertTo-Json -Compress
+    } catch {
+      @{
+        emptied = $false
+        beforeCount = 0
+        beforeBytes = 0
+        afterCount = -1
+        error = $_.Exception.Message
+      } | ConvertTo-Json -Compress
+    }
+  `);
+
+  if (!res.ok || !res.stdout) {
+    return {
+      emptied: false,
+      freedBytes: 0,
+      removedCount: 0,
+      error: res.stderr || res.error || 'Could not empty Windows Recycle Bin.',
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const emptied = Boolean(parsed.emptied);
+    return {
+      emptied,
+      freedBytes: emptied ? Number(parsed.beforeBytes || 0) : 0,
+      removedCount: emptied ? Number(parsed.beforeCount || 0) : 0,
+      error: emptied ? null : parsed.error || 'Windows Recycle Bin could not be fully emptied.',
+    };
+  } catch {
+    return {
+      emptied: false,
+      freedBytes: 0,
+      removedCount: 0,
+      error: 'Unreadable response while emptying Windows Recycle Bin.',
+    };
+  }
 }
 
 function formatMB(bytes) {
@@ -277,9 +426,6 @@ function appendScheduledHistory(entry) {
   }
 }
 
-/**
- * Read current Windows Task Scheduler task state via `schtasks /Query /XML`.
- */
 async function queryTaskSchedulerState() {
   if (!IS_WIN) {
     return { exists: false, schedule: null };
@@ -296,8 +442,7 @@ async function queryTaskSchedulerState() {
 }
 
 /**
- * Perform a full real Windows diagnostic scan and store an immutable snapshot for scanId.
- * Shared by interactive IPC scan AND `--scheduled-scan` CLI execution.
+ * Perform a full real Windows diagnostic scan across the 7 implemented modules.
  */
 async function performSystemScan(scanId) {
   const hostname = os.hostname();
@@ -307,36 +452,22 @@ async function performSystemScan(scanId) {
     'windows-settings': [],
     'system-errors': [],
     'registry-errors': [],
-    'dns-routing': [],
     'browser-bottlenecks': [],
-    'network-adapter': [],
-    'background-bandwidth': [],
-    'startup-threats': [],
-    'browser-hijackers': [],
     'defender-firewall': [],
-    'security-policies': [],
   };
 
-  // Fix 4 & 7: Explicit per-module check statuses ('scanned' | 'not-scanned' | 'unavailable')
   const moduleStatuses = {
     'accumulated-junk': 'scanned',
     'usability-issues': IS_WIN ? 'scanned' : 'unavailable',
     'windows-settings': IS_WIN ? 'scanned' : 'unavailable',
     'system-errors': IS_WIN ? 'scanned' : 'unavailable',
     'registry-errors': IS_WIN ? 'scanned' : 'unavailable',
-    'dns-routing': 'not-scanned', // Fix 13: No bogus DNS cache auto-flagging
     'browser-bottlenecks': 'scanned',
-    'network-adapter': 'not-scanned',
-    'background-bandwidth': 'not-scanned',
-    'startup-threats': 'not-scanned',
-    'browser-hijackers': 'not-scanned',
     'defender-firewall': IS_WIN ? 'scanned' : 'unavailable',
-    'security-policies': 'not-scanned',
   };
 
   const moduleNotes = {};
 
-  // Snapshot structures (Fix 6 & 10)
   const snapshot = {
     scanId,
     createdAt: Date.now(),
@@ -348,8 +479,8 @@ async function performSystemScan(scanId) {
     browserFiles: [],
     recycleBinBytes: 0,
     recycleBinCount: 0,
-    brokenShortcuts: [], // [{ shortcutPath, targetPath, rootDir }]
-    invalidRunKeys: [], // [{ name, rawValue, resolvedPath }]
+    brokenShortcuts: [],
+    invalidRunKeys: [],
   };
 
   // 1. User Temp Directory (%TEMP%)
@@ -420,7 +551,6 @@ async function performSystemScan(scanId) {
     });
   }
 
-  // Fix 4: Only real counted files — NO synthetic "+ 450"
   let filesInspected = userTemp.files + crashMeasure.files + browserMeasure.files;
 
   if (IS_WIN) {
@@ -445,7 +575,7 @@ async function performSystemScan(scanId) {
         $result.recycleMB = 0
       }
 
-      # 2. Broken Desktop & Start Menu shortcuts (Fix 5: skip reparse points/symlinks & offline/UNC targets)
+      # 2. Broken Desktop & Start Menu shortcuts (skip reparse points & non-fixed/offline drives)
       $broken = @()
       $shortcutCount = 0
       $shortcutOk = $false
@@ -504,7 +634,7 @@ async function performSystemScan(scanId) {
       $result.shortcutsInspected = $shortcutCount
       $result.brokenShortcuts = @($broken | Select-Object -First 25)
 
-      # 3. Raw HKCU Run registry entries (Fix 1: parsed in Node with resolveRunCommandExecutable)
+      # 3. Raw HKCU Run registry entries
       $runEntries = @()
       $runOk = $false
       try {
@@ -522,7 +652,7 @@ async function performSystemScan(scanId) {
       $result.runOk = $runOk
       $result.runEntries = @($runEntries)
 
-      # 4. Defender (Fix 7: -ErrorAction Stop inside explicit try/catch; never fabricate healthy)
+      # 4. Defender
       try {
         $mp = Get-MpComputerStatus -ErrorAction Stop
         $result.defenderQueried = $true
@@ -533,7 +663,7 @@ async function performSystemScan(scanId) {
         $result.defenderError = $_.Exception.Message
       }
 
-      # 5. Firewall (Fix 7: -ErrorAction Stop inside explicit try/catch)
+      # 5. Firewall
       try {
         $profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
         $fwDisabled = @($profiles | Where-Object { -not $_.Enabled } | Select-Object -ExpandProperty Name)
@@ -590,7 +720,7 @@ async function performSystemScan(scanId) {
             id: 'win-recycle-bin',
             label: 'Windows Recycle Bin Items',
             location: 'C:\\$Recycle.Bin',
-            detail: `${audit.recycleCount} deleted item${audit.recycleCount === 1 ? '' : 's'} occupying disk space.`,
+            detail: `${audit.recycleCount} deleted item${audit.recycleCount === 1 ? '' : 's'} occupying disk space (emptying clears the entire current Recycle Bin).`,
             sizeMB: recMB,
             impactLabel: recMB > 0 ? `${formatMBLabel(recMB)} reclaimable` : `${audit.recycleCount} items`,
             severity: recMB >= 500 ? 'high' : 'low',
@@ -599,7 +729,7 @@ async function performSystemScan(scanId) {
           });
         }
 
-        // Broken Shortcuts (Fix 5)
+        // Broken Shortcuts
         if (!audit.shortcutOk) {
           moduleStatuses['usability-issues'] = 'unavailable';
           moduleNotes['usability-issues'] = 'Could not read Desktop/Start Menu shortcuts.';
@@ -624,7 +754,7 @@ async function performSystemScan(scanId) {
           }
         }
 
-        // Invalid HKCU Run Registry Entries (Fix 1: resolved in Node via resolveRunCommandExecutable)
+        // Invalid HKCU Run Registry Entries
         if (!audit.runOk) {
           moduleStatuses['registry-errors'] = 'unavailable';
           moduleNotes['registry-errors'] = 'Could not read HKCU Run registry key.';
@@ -676,7 +806,7 @@ async function performSystemScan(scanId) {
           }
         }
 
-        // Windows Settings: Pending Reboot
+        // Pending Reboot
         if (!audit.pendingRebootQueried) {
           moduleStatuses['windows-settings'] = 'unavailable';
         } else if (audit.pendingReboot) {
@@ -692,7 +822,7 @@ async function performSystemScan(scanId) {
           });
         }
 
-        // System Errors (Event Viewer last 24h)
+        // System Errors
         if (!audit.eventsQueried) {
           moduleStatuses['system-errors'] = 'unavailable';
           moduleNotes['system-errors'] = 'System Event Log could not be read under current permissions.';
@@ -701,7 +831,7 @@ async function performSystemScan(scanId) {
             id: 'win-event-errors',
             label: 'Recent Windows System Event Errors',
             location: 'Event Viewer · System Log (Last 24h)',
-            detail: `${audit.sysErrorCount} critical/error system events logged in the past 24 hours. Review in Event Viewer if you notice crashes.`,
+            detail: `${audit.sysErrorCount} critical/error system events logged in the past 24 hours.`,
             impactLabel: `${audit.sysErrorCount} logged events`,
             severity: audit.sysErrorCount >= 15 ? 'high' : 'medium',
             selected: false,
@@ -709,7 +839,7 @@ async function performSystemScan(scanId) {
           });
         }
 
-        // Fix 7: Defender & Firewall Guard — explicit unavailable state if either query failed
+        // Defender & Firewall
         const defenderOk = Boolean(audit.defenderQueried);
         const firewallOk = Boolean(audit.firewallQueried);
         if (!defenderOk || !firewallOk) {
@@ -781,17 +911,10 @@ async function performSystemScan(scanId) {
     }
   }
 
-  // Ensure unscanned module IDs are always explicitly marked not-scanned
-  for (const unscannedId of UNSCANNED_MODULE_IDS) {
-    moduleStatuses[unscannedId] = 'not-scanned';
-  }
-
-  // Fix 10: Do NOT store snapshot or return results if cancelled during scan
   if (isScanCancelled(scanId)) {
     return null;
   }
 
-  // Freeze snapshot and retain only recent snapshots
   scanSnapshots.set(scanId, Object.freeze(snapshot));
   latestScanId = scanId;
   if (scanSnapshots.size > 5) {
@@ -811,26 +934,30 @@ async function performSystemScan(scanId) {
 }
 
 /**
- * Fix 3: Handle headless `--scheduled-scan` CLI launch from Windows Task Scheduler.
+ * Item 4 fix: Headless `--scheduled-scan` CLI launch with fail-closed AC power gate.
  */
 async function runScheduledScanHeadless() {
   const startedAt = new Date().toISOString();
   try {
     const taskState = await queryTaskSchedulerState();
-    const pluggedInOnly = taskState.schedule ? Boolean(taskState.schedule.pluggedInOnly) : true;
+    const pluggedInOnly = taskState.schedule ? Boolean(taskState.schedule.pluggedInOnly) : false;
 
     if (IS_WIN && pluggedInOnly) {
       const powerRes = await runPowerShell(
         `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus`,
         8000
       );
-      if (powerRes.ok && powerRes.stdout && powerRes.stdout.toLowerCase() === 'offline') {
+      const powerDecision = shouldRunOnCurrentPower(true, powerRes);
+      if (!powerDecision.allow) {
         appendScheduledHistory({
           timestamp: startedAt,
-          status: 'skipped-on-battery',
+          status: powerDecision.status,
           issuesFound: 0,
           filesInspected: 0,
-          note: 'Skipped scheduled scan because PC was running on battery power.',
+          note:
+            powerDecision.status === 'skipped-on-battery'
+              ? 'Skipped scheduled scan because PC was running on battery power.'
+              : 'Skipped scheduled scan because AC power status could not be verified.',
         });
         return;
       }
@@ -853,7 +980,7 @@ async function runScheduledScanHeadless() {
       issuesFound: totalIssues,
       filesInspected: result?.filesInspected || 0,
       note: result
-        ? `Scheduled scan inspected ${result.filesInspected.toLocaleString()} items and found ${totalIssues} issue${totalIssues === 1 ? '' : 's'}.`
+        ? `Scheduled scan inspected ${result.filesInspected.toLocaleString()} items and found ${totalIssues} finding${totalIssues === 1 ? '' : 's'}.`
         : 'Scheduled scan did not complete.',
     });
   } catch (err) {
@@ -903,7 +1030,6 @@ function createWindow() {
     },
   });
 
-  // Fix 14: Deny all popup windows and block untrusted navigation/redirects
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   const navOptions = { indexHtmlPath, devServerUrl };
@@ -927,7 +1053,29 @@ function createWindow() {
 }
 
 // ============================================================================
-// IPC: Diagnostic Scan & Cancellation (Fixes 1, 4, 5, 6, 7, 10, 13)
+// IPC: Windows Administrator Privilege Status & UAC Relaunch
+// ============================================================================
+
+ipcMain.handle('corepulse:get-privilege-status', async () => {
+  if (IS_WIN) {
+    isRunningAsAdmin = await checkIsWindowsAdmin();
+  }
+  return {
+    isAdmin: isRunningAsAdmin,
+    platform: process.platform,
+  };
+});
+
+ipcMain.handle('corepulse:relaunch-as-admin', async () => {
+  const res = await relaunchElevated();
+  if (res.ok) {
+    setTimeout(() => app.quit(), 150);
+  }
+  return res;
+});
+
+// ============================================================================
+// IPC: Diagnostic Scan & Cancellation
 // ============================================================================
 
 ipcMain.handle('corepulse:scan-system', async () => {
@@ -975,7 +1123,7 @@ ipcMain.handle('corepulse:cancel-scan', async (_event, scanId) => {
 });
 
 // ============================================================================
-// IPC: Per-Finding Repair Engine (Fixes 1, 5, 6, 10, 13)
+// IPC: Per-Finding Repair Engine (Items 1, 2, 3 fixed)
 // ============================================================================
 
 ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
@@ -989,6 +1137,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           : 'A repair operation is already running.',
       fixedIds: [],
       skippedIds: [],
+      partialResults: {},
       reclaimedMB: 0,
       removedFiles: 0,
       lockedFiles: 0,
@@ -1011,6 +1160,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
       error: 'No verified scan snapshot is available. Run a fresh scan before applying fixes.',
       fixedIds: [],
       skippedIds: [...findingIds],
+      partialResults: {},
       reclaimedMB: 0,
       removedFiles: 0,
       lockedFiles: 0,
@@ -1022,6 +1172,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
 
   const fixedIds = [];
   const skippedIds = [];
+  const partialResults = {};
   const removedRunKeys = [];
   let totalReclaimedBytes = 0;
   let totalRemovedFiles = 0;
@@ -1034,56 +1185,65 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
-        const outcome = evaluateRepairOutcome('file-cleanup', { removedFiles: res.removedFiles });
-        if (outcome.fixed) fixedIds.push(id);
-        else skippedIds.push(id);
+        const outcome = evaluateRepairOutcome('file-cleanup', {
+          removedFiles: res.removedFiles,
+          skippedFiles: res.skippedFiles,
+        });
+        if (outcome.fixed) {
+          fixedIds.push(id);
+        } else {
+          skippedIds.push(id);
+          if (outcome.partial) {
+            partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
+          }
+        }
       } else if (id === 'win-crash-dumps') {
         const res = deleteEnumeratedFiles(snapshot.crashFiles, snapshot.crashRoots);
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
-        const outcome = evaluateRepairOutcome('file-cleanup', { removedFiles: res.removedFiles });
-        if (outcome.fixed) fixedIds.push(id);
-        else skippedIds.push(id);
+        const outcome = evaluateRepairOutcome('file-cleanup', {
+          removedFiles: res.removedFiles,
+          skippedFiles: res.skippedFiles,
+        });
+        if (outcome.fixed) {
+          fixedIds.push(id);
+        } else {
+          skippedIds.push(id);
+          if (outcome.partial) {
+            partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
+          }
+        }
       } else if (id === 'win-browser-cache') {
         const res = deleteEnumeratedFiles(snapshot.browserFiles, snapshot.browserRoots);
         totalReclaimedBytes += res.freedBytes;
         totalRemovedFiles += res.removedFiles;
         totalLockedFiles += res.skippedFiles;
-        const outcome = evaluateRepairOutcome('file-cleanup', { removedFiles: res.removedFiles });
-        if (outcome.fixed) fixedIds.push(id);
-        else skippedIds.push(id);
-      } else if (id === 'win-recycle-bin' && IS_WIN) {
-        // Fix 6: Verify actual empty (do NOT silently swallow errors) and count bytes only on verified empty
-        const res = await runPowerShell(`
-          try {
-            Clear-RecycleBin -Force -ErrorAction Stop
-            $shell = New-Object -ComObject Shell.Application
-            $remaining = @($shell.NameSpace(10).Items()).Count
-            @{ emptied = ($remaining -eq 0); remaining = $remaining } | ConvertTo-Json -Compress
-          } catch {
-            @{ emptied = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
-          }
-        `);
-        let emptied = false;
-        if (res.ok && res.stdout) {
-          try {
-            const parsed = JSON.parse(res.stdout);
-            emptied = Boolean(parsed.emptied);
-          } catch {
-            emptied = false;
+        const outcome = evaluateRepairOutcome('file-cleanup', {
+          removedFiles: res.removedFiles,
+          skippedFiles: res.skippedFiles,
+        });
+        if (outcome.fixed) {
+          fixedIds.push(id);
+        } else {
+          skippedIds.push(id);
+          if (outcome.partial) {
+            partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
           }
         }
-        const outcome = evaluateRepairOutcome('recycle-bin', { emptySucceeded: emptied });
+      } else if (id === 'win-recycle-bin' && IS_WIN) {
+        // Item 3 fix: Re-measure live bin right before emptying and count live freed bytes
+        const binRes = await emptyLiveRecycleBin();
+        const outcome = evaluateRepairOutcome('recycle-bin', { emptySucceeded: binRes.emptied });
         if (outcome.fixed) {
-          totalReclaimedBytes += Number(snapshot.recycleBinBytes || 0);
-          totalRemovedFiles += Math.max(1, Number(snapshot.recycleBinCount || 0));
+          totalReclaimedBytes += binRes.freedBytes;
+          totalRemovedFiles += binRes.removedCount;
           fixedIds.push(id);
         } else {
           skippedIds.push(id);
         }
       } else if (id === 'win-broken-shortcuts') {
-        // Fix 5: Re-verify each shortcut before deleting (still inside Desktop/StartMenu, not symlink, target still missing)
+        // Item 1 fix: Re-verify live fixed-drive readiness + target absence + junction-free shortcut path
         let eligibleChecked = 0;
         let removedCount = 0;
         let noLongerBrokenCount = 0;
@@ -1096,27 +1256,66 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
           if (
             typeof shortcutPath !== 'string' ||
             !shortcutPath.toLowerCase().endsWith('.lnk') ||
-            !isPathInsideRoot(shortcutPath, rootDir)
+            !targetPath ||
+            typeof targetPath !== 'string'
           ) {
             continue;
           }
 
           eligibleChecked += 1;
 
-          try {
-            const lstat = fs.lstatSync(shortcutPath);
-            if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          // Verify shortcut still sits canonically inside rootDir with no symlink/junction
+          const shortcutCheck = verifyRealPathInsideRoot(shortcutPath, rootDir);
+          if (!shortcutCheck.ok) {
+            if (shortcutCheck.reason === 'missing-or-unreadable' && !fs.existsSync(shortcutPath)) {
+              noLongerBrokenCount += 1;
+            } else {
               failedDeletes += 1;
-              continue;
             }
-          } catch {
-            // Shortcut was already deleted externally
-            noLongerBrokenCount += 1;
             continue;
           }
 
-          // If target came back online/exists now, do NOT delete the shortcut
-          if (targetPath && fs.existsSync(targetPath)) {
+          // Re-check live DriveInfo.IsReady + Fixed drive + Test-Path before deleting!
+          if (IS_WIN) {
+            const driveCheckRes = await runPowerShell(
+              `
+                try {
+                  $tp = $env:CP_TARGET_PATH
+                  if (-not ($tp -match '^[A-Za-z]:\\\\') -or $tp.StartsWith('\\\\')) {
+                    @{ driveReady = $false; targetExists = $false } | ConvertTo-Json -Compress
+                  } else {
+                    $di = New-Object System.IO.DriveInfo($tp.Substring(0, 3))
+                    $ready = [bool]($di.IsReady -and ($di.DriveType -eq [System.IO.DriveType]::Fixed))
+                    $exists = $false
+                    if ($ready) { $exists = [bool](Test-Path -LiteralPath $tp) }
+                    @{ driveReady = $ready; targetExists = $exists } | ConvertTo-Json -Compress
+                  }
+                } catch {
+                  @{ driveReady = $false; targetExists = $false } | ConvertTo-Json -Compress
+                }
+              `,
+              8000,
+              { CP_TARGET_PATH: targetPath }
+            );
+
+            let liveTarget = { driveReady: false, targetExists: false };
+            try {
+              liveTarget = JSON.parse(driveCheckRes.stdout || '{}');
+            } catch {
+              liveTarget = { driveReady: false, targetExists: false };
+            }
+
+            if (!liveTarget.driveReady) {
+              // Target drive went offline or could not be verified -> NEVER delete shortcut
+              failedDeletes += 1;
+              continue;
+            }
+            if (liveTarget.targetExists) {
+              // Target now exists again -> keep shortcut, count as no longer broken
+              noLongerBrokenCount += 1;
+              continue;
+            }
+          } else if (fs.existsSync(targetPath)) {
             noLongerBrokenCount += 1;
             continue;
           }
@@ -1146,7 +1345,6 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
         if (outcome.fixed) fixedIds.push(id);
         else skippedIds.push(id);
       } else if (id === 'win-invalid-run-keys' && IS_WIN) {
-        // Fix 1: Re-read & re-resolve immediately before Remove-ItemProperty, then verify absence
         const targets = snapshot.invalidRunKeys.filter(
           (item) => item && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 200
         );
@@ -1180,7 +1378,6 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
             continue;
           }
 
-          // Re-verify value matches snapshot and executable is STILL orphaned
           const recheck = resolveRunCommandExecutable(currentState.value, {
             env: process.env,
             fileExists: (p) => {
@@ -1258,7 +1455,6 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
         if (outcome.fixed) fixedIds.push(id);
         else skippedIds.push(id);
       } else {
-        // Informational / manual-only system items (e.g., pending reboot, firewall/defender off)
         skippedIds.push(id);
       }
     }
@@ -1267,6 +1463,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
       ok: true,
       fixedIds,
       skippedIds,
+      partialResults,
       reclaimedMB: formatMB(totalReclaimedBytes),
       removedFiles: totalRemovedFiles,
       lockedFiles: totalLockedFiles,
@@ -1278,7 +1475,7 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
 });
 
 // ============================================================================
-// IPC: Startup Apps via Windows Native StartupApproved\Run (Fix 9)
+// IPC: Startup Apps via Windows Native StartupApproved\Run
 // ============================================================================
 
 ipcMain.handle('corepulse:get-startup-apps', async () => {
@@ -1299,7 +1496,6 @@ ipcMain.handle('corepulse:get-startup-apps', async () => {
       return $bytes
     }
 
-    # Fix 9: Safe migration from legacy HKCU\\Software\\CorePulse\\DisabledRun back into Run + StartupApproved
     try {
       if (Test-Path $legacyPath) {
         New-Item -Path $runPath -Force | Out-Null
@@ -1313,7 +1509,6 @@ ipcMain.handle('corepulse:get-startup-apps', async () => {
             if (-not $existing) {
               Set-ItemProperty -Path $runPath -Name $lp.Name -Value ([string]$lp.Value) -ErrorAction Stop
             }
-            # Confirm present in Run before touching StartupApproved or deleting legacy key
             $confirmed = Get-ItemPropertyValue -Path $runPath -Name $lp.Name -ErrorAction Stop
             if ($confirmed) {
               New-ItemProperty -Path $approvedPath -Name $lp.Name -PropertyType Binary -Value $disabledBytes -Force -ErrorAction Stop | Out-Null
@@ -1324,7 +1519,6 @@ ipcMain.handle('corepulse:get-startup-apps', async () => {
       }
     } catch {}
 
-    # Read Run entries & join StartupApproved\Run binary bytes
     $approvedMap = @{}
     try {
       if (Test-Path $approvedPath) {
@@ -1379,7 +1573,6 @@ ipcMain.handle('corepulse:get-startup-apps', async () => {
         command: item.command,
         publisher: item.publisher || 'Windows User Startup',
         category: item.category || 'Registry (HKCU\\Run)',
-        // Fix 9: Do NOT fabricate impact/delaySeconds on Windows desktop
         impact: null,
         delaySeconds: null,
         enabled: isStartupApprovedEnabled(item.approvedBytes),
@@ -1399,14 +1592,12 @@ ipcMain.handle('corepulse:toggle-startup-app', async (_event, payload) => {
   const enable = Boolean(payload.enable);
   const bytesHex = buildStartupApprovedBytes(enable).toString('hex');
 
-  // Fix 9: Write ONLY StartupApproved\Run REG_BINARY — NEVER delete from HKCU\...\Run
   const psScript = `
     $runPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
     $approvedPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'
     $name = $env:CP_KEY_NAME
     $hex = $env:CP_BYTES_HEX
     try {
-      # Verify the entry actually exists in Run
       $null = Get-ItemPropertyValue -Path $runPath -Name $name -ErrorAction Stop
       New-Item -Path $approvedPath -Force | Out-Null
       $bytes = New-Object byte[] ($hex.Length / 2)
@@ -1434,7 +1625,6 @@ ipcMain.handle('corepulse:toggle-startup-app', async (_event, payload) => {
   };
 });
 
-// Safe Undo: Restore an orphaned HKCU Run key removed during repair
 ipcMain.handle('corepulse:restore-run-key', async (_event, payload) => {
   if (!IS_WIN || !payload || typeof payload.name !== 'string' || typeof payload.command !== 'string') {
     return { ok: false, error: 'Invalid startup key payload.' };
@@ -1458,7 +1648,7 @@ ipcMain.handle('corepulse:restore-run-key', async (_event, payload) => {
 });
 
 // ============================================================================
-// IPC: Real Drive C:\ Breakdown & Disclosed-File Cleanup (Fix 6)
+// IPC: Real Drive C:\ Breakdown & Strict Disk Cleanup (Items 2 & 3 fixed)
 // ============================================================================
 
 ipcMain.handle('corepulse:get-disk-info', async () => {
@@ -1472,7 +1662,6 @@ ipcMain.handle('corepulse:get-disk-info', async () => {
   const crashMeasure = measureDirectoriesWithFiles(crashRoots, MAX_SCAN_ENTRIES_PER_ROOT);
   const browserMeasure = measureDirectoriesWithFiles(browserRoots, MAX_SCAN_ENTRIES_PER_ROOT);
 
-  // Store exact disclosed file lists for subsequent clean-disk-target calls
   diskSnapshotByTarget['f-temp-win'] = {
     files: [...userTemp.filePaths, ...crashMeasure.filePaths],
     roots: [userTempRoot, ...crashRoots],
@@ -1532,6 +1721,7 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
   if (activeOperation !== 'idle') {
     return {
       ok: false,
+      partial: false,
       error: 'Another scan or repair operation is currently running.',
       freedGB: 0,
       freedMB: 0,
@@ -1568,43 +1758,26 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
 
     if ((targetId === 'f-temp-recycle' || targetId === 'all') && IS_WIN) {
       recycleRequested = true;
-      const recSnap = diskSnapshotByTarget['f-temp-recycle'];
-      const res = await runPowerShell(`
-        try {
-          Clear-RecycleBin -Force -ErrorAction Stop
-          $shell = New-Object -ComObject Shell.Application
-          $remaining = @($shell.NameSpace(10).Items()).Count
-          @{ emptied = ($remaining -eq 0) } | ConvertTo-Json -Compress
-        } catch {
-          @{ emptied = $false } | ConvertTo-Json -Compress
-        }
-      `);
-      try {
-        recycleEmptied = Boolean(JSON.parse(res.stdout || '{}').emptied);
-      } catch {
-        recycleEmptied = false;
-      }
+      const binRes = await emptyLiveRecycleBin();
+      recycleEmptied = binRes.emptied;
       if (recycleEmptied) {
-        freedBytes += Number(recSnap.bytes || 0);
-        removedFiles += Math.max(1, Number(recSnap.count || 0));
-        recSnap.bytes = 0;
-        recSnap.count = 0;
+        freedBytes += binRes.freedBytes;
+        removedFiles += binRes.removedCount;
+        diskSnapshotByTarget['f-temp-recycle'] = { bytes: 0, count: 0 };
       }
     }
 
-    // Fix 6: Return ok: false if nothing was removed / Recycle Bin failed
-    const succeeded =
-      targetId === 'f-temp-recycle'
-        ? recycleEmptied
-        : removedFiles > 0 || (recycleRequested && recycleEmptied);
+    const outcome = evaluateDiskCleanOutcome(targetId, {
+      removedFiles,
+      skippedFiles,
+      recycleRequested,
+      recycleEmptied,
+    });
 
     return {
-      ok: succeeded,
-      error: succeeded
-        ? null
-        : targetId === 'f-temp-recycle'
-          ? 'Could not empty Windows Recycle Bin.'
-          : 'No enumerated files could be deleted (files may be locked by running apps or already cleaned).',
+      ok: outcome.ok,
+      partial: outcome.partial,
+      error: outcome.error,
       freedGB: Number((freedBytes / 1024 ** 3).toFixed(2)),
       freedMB: formatMB(freedBytes),
       removedFiles,
@@ -1616,7 +1789,7 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
 });
 
 // ============================================================================
-// IPC: Live Telemetry & Protected Process Management (Fix 2)
+// IPC: Live Telemetry & Protected Process Management
 // ============================================================================
 
 ipcMain.handle('corepulse:get-telemetry', async () => {
@@ -1709,11 +1882,9 @@ ipcMain.handle('corepulse:get-telemetry', async () => {
       }
     }
   } else {
-    // Give a brief interval on non-Windows so cpuSnapA -> cpuSnapB measures a real delta
     await sleep(120);
   }
 
-  // Fix 2: Compute CPU % from this sample's own snapA -> snapB pair (never racy global snapshot)
   const cpuSnapB = os.cpus();
   const cpuPercent = computeSystemCpuPercent(cpuSnapA, cpuSnapB);
 
@@ -1731,7 +1902,6 @@ ipcMain.handle('corepulse:get-telemetry', async () => {
   };
 });
 
-// Fix 2: Re-resolve live image name by PID before kill, enforce denylist, NEVER pass /T
 ipcMain.handle('corepulse:end-process', async (_event, payload) => {
   if (!IS_WIN || !payload) {
     return { ok: false, error: 'Process termination is only available on Windows.' };
@@ -1747,7 +1917,6 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
     return { ok: false, error: 'Protected Windows system process cannot be terminated.' };
   }
 
-  // Resolve LIVE image name for PID right before calling taskkill
   const verifyRes = await runPowerShell(
     `
       try {
@@ -1783,7 +1952,6 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
     };
   }
 
-  // Fix 2: Terminate ONLY the single PID — NO /T flag!
   const res = await runCommand('taskkill.exe', ['/PID', String(pid), '/F'], 10000);
   return {
     ok: res.ok,
@@ -1792,7 +1960,7 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
 });
 
 // ============================================================================
-// IPC: Windows Task Scheduler (Fix 3)
+// IPC: Windows Task Scheduler
 // ============================================================================
 
 ipcMain.handle('corepulse:get-schedule', async () => {
@@ -1828,11 +1996,11 @@ ipcMain.handle('corepulse:set-schedule', async (_event, schedule) => {
     return { ok: true, removed: true };
   }
 
-  // Create/update via Task Scheduler XML so <DisallowStartIfOnBatteries> is enforced natively
-  const xml = buildTaskSchedulerXml(schedule, process.execPath);
+  const xml = buildTaskSchedulerXml(schedule, process.execPath, {
+    runHighest: isRunningAsAdmin,
+  });
   const tempXmlPath = path.join(os.tmpdir(), `corepulse-task-${process.pid}-${Date.now()}.xml`);
   try {
-    // Write UTF-16LE with BOM as expected by Windows Task Scheduler XML
     const bom = Buffer.from([0xff, 0xfe]);
     const body = Buffer.from(xml, 'utf16le');
     fs.writeFileSync(tempXmlPath, Buffer.concat([bom, body]));
@@ -1865,7 +2033,7 @@ ipcMain.handle('corepulse:set-schedule', async (_event, schedule) => {
 });
 
 // ============================================================================
-// IPC: Differentiators (Battery Health, Power Profiles, Large File Hunter)
+// IPC: Battery Health, Truthful Power Profiles (Item 5), & Large File Hunter
 // ============================================================================
 
 ipcMain.handle('corepulse:get-battery-health', async () => {
@@ -1911,46 +2079,79 @@ ipcMain.handle('corepulse:get-battery-health', async () => {
   }
 });
 
+// Item 5 fix: Never fabricate 'balanced' when powercfg /getactivescheme fails or returns unreadable output
 ipcMain.handle('corepulse:get-power-profile', async () => {
-  if (!IS_WIN) return { activeGuid: null, profileId: 'balanced', label: 'Balanced' };
+  if (!IS_WIN) {
+    return { ok: false, activeGuid: null, profileId: null, label: 'Unavailable' };
+  }
 
   const res = await runCommand('powercfg.exe', ['/getactivescheme'], 8000);
   if (!res.ok || !res.stdout) {
-    return { activeGuid: null, profileId: 'balanced', label: 'Balanced' };
+    return {
+      ok: false,
+      activeGuid: null,
+      profileId: null,
+      label: 'Unavailable',
+      error: res.stderr || res.error || 'Could not query active Windows power scheme.',
+    };
   }
-  const match = /([0-9a-fA-F-]{36})\s+\(([^)]+)\)/.exec(res.stdout);
-  const guid = match ? match[1].toLowerCase() : null;
-  const label = match ? match[2] : 'Balanced';
 
-  let profileId = 'balanced';
+  const match = /([0-9a-fA-F-]{36})\s+\(([^)]+)\)/.exec(res.stdout);
+  if (!match) {
+    return {
+      ok: false,
+      activeGuid: null,
+      profileId: null,
+      label: 'Unavailable',
+      error: 'Unrecognized powercfg output.',
+    };
+  }
+
+  const guid = match[1].toLowerCase();
+  const label = match[2];
+
+  let profileId = null;
   if (guid === POWER_GUIDS['high-performance'] || /high|ultimate|performance/i.test(label)) {
     profileId = 'gaming-boost';
   } else if (guid === POWER_GUIDS['power-saver'] || /saver|eco/i.test(label)) {
     profileId = 'silent-battery';
+  } else if (guid === POWER_GUIDS.balanced || /balanced/i.test(label)) {
+    profileId = 'balanced';
   }
 
-  return { activeGuid: guid, profileId, label };
+  return { ok: true, activeGuid: guid, profileId, label };
 });
 
+// Item 5 fix: Never silently fall back to Balanced while claiming Gaming Boost succeeded
 ipcMain.handle('corepulse:apply-power-profile', async (_event, profileId) => {
-  if (!IS_WIN) return { ok: false, error: 'Power profiles are only available on Windows desktop.' };
+  if (!IS_WIN) {
+    return { ok: false, profileId: null, error: 'Power profiles are only available on Windows desktop.' };
+  }
 
   let targetGuid = POWER_GUIDS.balanced;
   if (profileId === 'gaming-boost') targetGuid = POWER_GUIDS['high-performance'];
   if (profileId === 'silent-battery') targetGuid = POWER_GUIDS['power-saver'];
 
   let res = await runCommand('powercfg.exe', ['/setactive', targetGuid], 8000);
-  let fallbackUsed = false;
 
   if (!res.ok && targetGuid !== POWER_GUIDS.balanced) {
     const dupRes = await runCommand('powercfg.exe', ['/duplicatescheme', targetGuid], 8000);
     const createdGuid = /([0-9a-fA-F-]{36})/.exec(dupRes.stdout || '')?.[1];
     if (createdGuid) {
       res = await runCommand('powercfg.exe', ['/setactive', createdGuid], 8000);
-    } else {
-      res = await runCommand('powercfg.exe', ['/setactive', POWER_GUIDS.balanced], 8000);
-      fallbackUsed = true;
     }
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      profileId: null,
+      dnsFlushed: false,
+      error:
+        res.stderr ||
+        res.error ||
+        'Windows could not activate the requested power scheme (Modern Standby hardware or permissions may restrict this plan).',
+    };
   }
 
   let dnsFlushed = false;
@@ -1960,11 +2161,10 @@ ipcMain.handle('corepulse:apply-power-profile', async (_event, profileId) => {
   }
 
   return {
-    ok: res.ok,
+    ok: true,
     profileId,
-    fallbackUsed,
     dnsFlushed,
-    error: res.ok ? null : res.stderr || res.error || 'Could not switch Windows power scheme.',
+    error: null,
   };
 });
 
@@ -2001,10 +2201,13 @@ ipcMain.handle('corepulse:scan-large-files', async (_event, minSizeMB = 50) => {
           if (entry.isDirectory()) {
             const lower = entry.name.toLowerCase();
             if (lower === 'node_modules' || lower === '.git' || lower.startsWith('$')) continue;
-            stack.push({ dir: fullPath, depth: current.depth + 1 });
+            const dirCheck = verifyRealPathInsideRoot(fullPath, root.dir, { expectDirectory: true });
+            if (dirCheck.ok) stack.push({ dir: fullPath, depth: current.depth + 1 });
           } else if (entry.isFile()) {
             scannedCount += 1;
-            const stat = fs.statSync(fullPath);
+            const fileCheck = verifyRealPathInsideRoot(fullPath, root.dir);
+            if (!fileCheck.ok) continue;
+            const stat = fs.lstatSync(fullPath);
             if (stat.size >= thresholdBytes) {
               const ext = path.extname(entry.name).toLowerCase().replace('.', '') || 'file';
               largeFiles.push({
@@ -2043,9 +2246,9 @@ ipcMain.handle('corepulse:trash-file', async (_event, filePath) => {
     path.join(home, 'Documents'),
     path.join(home, 'Videos'),
   ];
-  const isAllowed = allowedRoots.some((root) => isPathInsideRoot(filePath, root));
+  const isAllowed = allowedRoots.some((root) => verifyRealPathInsideRoot(filePath, root).ok);
   if (!isAllowed) {
-    return { ok: false, error: 'Only files inside user Downloads, Desktop, Documents, or Videos can be trashed.' };
+    return { ok: false, error: 'Only real files inside Downloads, Desktop, Documents, or Videos can be trashed.' };
   }
 
   try {
@@ -2070,16 +2273,31 @@ ipcMain.handle('corepulse:show-in-folder', async (_event, filePath) => {
 });
 
 // ============================================================================
-// App Lifecycle (with --scheduled-scan headless support)
+// App Lifecycle (Headless --scheduled-scan + Interactive UAC Elevation Gate)
 // ============================================================================
 
 const isScheduledScanRun = process.argv.includes('--scheduled-scan');
+const elevationAlreadyAttempted = process.argv.includes('--elevation-attempted');
 
 app.whenReady().then(async () => {
+  if (IS_WIN) {
+    isRunningAsAdmin = await checkIsWindowsAdmin();
+  }
+
   if (isScheduledScanRun) {
     await runScheduledScanHeadless();
     app.quit();
     return;
+  }
+
+  // Interactive Windows launch: request Administrator elevation once if started non-elevated
+  if (IS_WIN && !isRunningAsAdmin && !elevationAlreadyAttempted) {
+    const elevatedLaunch = await relaunchElevated();
+    if (elevatedLaunch.ok) {
+      app.quit();
+      return;
+    }
+    // User declined UAC or elevation unavailable -> continue with Standard User fallback banner
   }
 
   createWindow();

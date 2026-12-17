@@ -12,6 +12,8 @@ export type CategoryId = 'performance' | 'internet' | 'protection';
 
 export type ModuleCheckStatus = 'idle' | 'scanned' | 'not-scanned' | 'unavailable';
 
+export type PrivilegeStatus = 'administrator' | 'standard' | 'preview';
+
 export interface DiagnosticFinding {
   id: string;
   label: string;
@@ -23,6 +25,10 @@ export interface DiagnosticFinding {
   selected: boolean;
   resolved: boolean;
   capHit?: boolean;
+  partialSummary?: {
+    removed: number;
+    skipped: number;
+  };
 }
 
 export interface DiagnosticModule {
@@ -50,7 +56,7 @@ export interface ScanSchedule {
 
 export interface ScheduledScanHistoryEntry {
   timestamp: string;
-  status: 'completed' | 'skipped-on-battery' | 'failed';
+  status: 'completed' | 'skipped-on-battery' | 'skipped-power-unknown' | 'failed';
   issuesFound: number;
   filesInspected: number;
   note: string;

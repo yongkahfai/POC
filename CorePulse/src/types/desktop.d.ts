@@ -31,6 +31,7 @@ export interface DesktopRepairResult {
   error?: string;
   fixedIds: string[];
   skippedIds: string[];
+  partialResults?: Record<string, { removed: number; skipped: number }>;
   reclaimedMB: number;
   removedFiles: number;
   lockedFiles: number;
@@ -104,6 +105,8 @@ export interface DesktopLargeFilesResult {
 export interface CorePulseDesktopBridge {
   isDesktop: boolean;
   platform: string;
+  getPrivilegeStatus: () => Promise<{ isAdmin: boolean; platform: string }>;
+  relaunchAsAdmin: () => Promise<{ ok: boolean; error?: string | null }>;
   scanSystem: () => Promise<DesktopScanResult>;
   cancelScan: (scanId?: number | null) => Promise<{ ok: boolean; cancelledScanId?: number }>;
   applyRepair: (payload: DesktopRepairPayload) => Promise<DesktopRepairResult>;
@@ -119,6 +122,7 @@ export interface CorePulseDesktopBridge {
   getDiskInfo: () => Promise<DesktopDiskInfo | null>;
   cleanDiskTarget: (targetId: string) => Promise<{
     ok: boolean;
+    partial?: boolean;
     error?: string | null;
     freedGB: number;
     freedMB: number;
@@ -143,14 +147,15 @@ export interface CorePulseDesktopBridge {
   }>;
   getBatteryHealth: () => Promise<DesktopBatteryHealth | null>;
   getPowerProfile: () => Promise<{
+    ok: boolean;
     activeGuid: string | null;
-    profileId: 'gaming-boost' | 'balanced' | 'silent-battery';
+    profileId: 'gaming-boost' | 'balanced' | 'silent-battery' | null;
     label: string;
+    error?: string;
   }>;
   applyPowerProfile: (profileId: 'gaming-boost' | 'balanced' | 'silent-battery') => Promise<{
     ok: boolean;
-    profileId: string;
-    fallbackUsed?: boolean;
+    profileId: string | null;
     dnsFlushed?: boolean;
     error?: string | null;
   }>;

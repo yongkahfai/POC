@@ -1,10 +1,10 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 
 /**
  * Protected Windows & CorePulse process names (lowercased, without .exe).
- * Fix 2: Expanded denylist covering shell experience hosts and input hosts.
  */
 const PROTECTED_PROCESS_NAMES = new Set([
   'system',
@@ -33,19 +33,12 @@ const PROTECTED_PROCESS_NAMES = new Set([
 ]);
 
 /**
- * Modules that currently have no real Windows diagnostic check implemented.
- * Fix 4: These must always be marked 'not-scanned' and never 'All clear' / 'Healthy'.
+ * Active unimplemented placeholder module IDs (empty now that all 6 placeholders were removed).
  */
-const UNSCANNED_MODULE_IDS = new Set([
-  'network-adapter',
-  'background-bandwidth',
-  'startup-threats',
-  'browser-hijackers',
-  'security-policies',
-]);
+const UNSCANNED_MODULE_IDS = new Set();
 
 /**
- * All 13 diagnostic module IDs grouped by their category.
+ * All 7 implemented diagnostic module IDs grouped by their category.
  */
 const MODULE_CATEGORY_MAP = {
   performance: [
@@ -55,18 +48,8 @@ const MODULE_CATEGORY_MAP = {
     'system-errors',
     'registry-errors',
   ],
-  internet: [
-    'dns-routing',
-    'browser-bottlenecks',
-    'network-adapter',
-    'background-bandwidth',
-  ],
-  protection: [
-    'startup-threats',
-    'browser-hijackers',
-    'defender-firewall',
-    'security-policies',
-  ],
+  internet: ['browser-bottlenecks'],
+  protection: ['defender-firewall'],
 };
 
 function normalizeProcessName(rawName) {
@@ -105,15 +88,7 @@ function expandWindowsEnvVars(input, env = process.env) {
 }
 
 /**
- * Fix 1: Parse a Windows HKCU Run command string without truncating unquoted paths with spaces.
- * Rules:
- * - Expand %VAR% environment variables first.
- * - If quoted ("C:\Program Files\App\app.exe" --flag), extract the quoted segment.
- * - If unquoted, test the full trimmed string first; if not found, test progressive
- *   space-delimited prefixes (C:\Program, C:\Program Files\Vendor\app.exe, ...) against fileExists.
- * - Only flag isOrphaned === true when the resolved candidate looks like a local drive path
- *   (^[A-Za-z]:\\) AND no candidate prefix exists as a file.
- * - Never flag non-local or command-name-only entries (e.g. "rundll32.exe ...", UNC paths) as orphaned.
+ * Parse a Windows HKCU Run command string without truncating unquoted paths with spaces.
  */
 function resolveRunCommandExecutable(rawCommand, options = {}) {
   const env = options.env || process.env;
@@ -130,7 +105,6 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
     };
   }
 
-  // Quoted executable path
   if (trimmed.startsWith('"')) {
     const closingQuote = trimmed.indexOf('"', 1);
     if (closingQuote > 1) {
@@ -156,7 +130,6 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
     }
   }
 
-  // Unquoted command line: expand env vars on full string first
   const expanded = expandWindowsEnvVars(trimmed, env).trim();
   if (!/^[A-Za-z]:\\/.test(expanded)) {
     return {
@@ -168,7 +141,6 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
     };
   }
 
-  // 1. Test full expanded path first (handles path with spaces and no args)
   if (fileExists(expanded)) {
     return {
       raw: trimmed,
@@ -179,7 +151,6 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
     };
   }
 
-  // 2. Test progressive space-delimited prefixes (matching Windows CreateProcess behavior)
   const tokens = expanded.split(/\s+/);
   let bestCandidate = expanded;
   for (let i = 1; i <= tokens.length; i += 1) {
@@ -198,7 +169,6 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
     }
   }
 
-  // 3. Also test if the command ends right before a switch like /arg or -arg
   const switchMatch = /^(.+?)\s+[-/]/.exec(expanded);
   if (switchMatch && switchMatch[1]) {
     const beforeSwitch = switchMatch[1].trim();
@@ -226,8 +196,7 @@ function resolveRunCommandExecutable(rawCommand, options = {}) {
 }
 
 /**
- * Fix 2: Compute system CPU percentage from two explicit os.cpus() snapshots.
- * Returns null if delta is zero/invalid rather than fabricating a fake 5%.
+ * Compute system CPU percentage from two explicit os.cpus() snapshots.
  */
 function computeSystemCpuPercent(snapA, snapB) {
   if (!Array.isArray(snapA) || !Array.isArray(snapB) || snapA.length === 0 || snapB.length === 0) {
@@ -256,8 +225,7 @@ function computeSystemCpuPercent(snapA, snapB) {
 }
 
 /**
- * Fix 2: Compute real per-process CPU % from two TotalProcessorTime (seconds) readings.
- * Returns null on first sample or invalid elapsed time.
+ * Compute real per-process CPU % from two TotalProcessorTime (seconds) readings.
  */
 function computeProcessCpuPercent(prevCpuSeconds, nextCpuSeconds, elapsedSeconds, cpuCores) {
   if (
@@ -279,16 +247,22 @@ function computeProcessCpuPercent(prevCpuSeconds, nextCpuSeconds, elapsedSeconds
 }
 
 /**
- * Fix 1, 5, 6: Strict repair outcome evaluator so no finding is marked fixed when nothing succeeded.
+ * Strict repair outcome evaluator.
+ * Item 2 fix: file-cleanup is fully fixed ONLY when removedFiles > 0 AND skippedFiles === 0.
+ * If some files deleted while others remained locked/skipped, return fixed: false, partial: true.
  */
 function evaluateRepairOutcome(kind, metrics = {}) {
   switch (kind) {
     case 'file-cleanup': {
       const removedFiles = Number(metrics.removedFiles || 0);
-      return {
-        fixed: removedFiles > 0,
-        reason: removedFiles > 0 ? 'cleaned' : 'no-files-removed',
-      };
+      const skippedFiles = Number(metrics.skippedFiles || 0);
+      if (removedFiles > 0 && skippedFiles === 0) {
+        return { fixed: true, partial: false, reason: 'cleaned' };
+      }
+      if (removedFiles > 0 && skippedFiles > 0) {
+        return { fixed: false, partial: true, reason: 'partially-cleaned' };
+      }
+      return { fixed: false, partial: false, reason: 'no-files-removed' };
     }
     case 'broken-shortcuts': {
       const eligibleChecked = Number(metrics.eligibleChecked || 0);
@@ -301,6 +275,7 @@ function evaluateRepairOutcome(kind, metrics = {}) {
         (removedCount > 0 || noLongerBrokenCount > 0);
       return {
         fixed,
+        partial: !fixed && removedCount > 0,
         reason: fixed
           ? 'shortcuts-resolved'
           : eligibleChecked === 0
@@ -316,6 +291,7 @@ function evaluateRepairOutcome(kind, metrics = {}) {
       const fixed = targetCount > 0 && verifiedAbsentCount === targetCount;
       return {
         fixed,
+        partial: !fixed && verifiedAbsentCount > 0,
         reason: fixed
           ? 'keys-removed-and-verified'
           : targetCount === 0
@@ -327,6 +303,7 @@ function evaluateRepairOutcome(kind, metrics = {}) {
       const emptySucceeded = Boolean(metrics.emptySucceeded);
       return {
         fixed: emptySucceeded,
+        partial: false,
         reason: emptySucceeded ? 'recycle-bin-emptied' : 'recycle-bin-failed',
       };
     }
@@ -334,17 +311,79 @@ function evaluateRepairOutcome(kind, metrics = {}) {
       const updated = Boolean(metrics.updated);
       return {
         fixed: updated,
+        partial: false,
         reason: updated ? 'definitions-updated' : 'update-failed',
       };
     }
     default:
-      return { fixed: false, reason: 'manual-only' };
+      return { fixed: false, partial: false, reason: 'manual-only' };
   }
 }
 
 /**
- * Fix 4 & 7: Summarize a diagnostic category honestly.
- * A category is 'all-clear' ONLY when every module in it was 'scanned' AND has 0 unresolved findings.
+ * Item 3 fix: Strict evaluator for Disk Analyzer clean-disk-target outcomes.
+ * For 'all', a failed Recycle Bin empty or locked/skipped temp files MUST NOT return ok: true.
+ */
+function evaluateDiskCleanOutcome(targetId, metrics = {}) {
+  const removedFiles = Number(metrics.removedFiles || 0);
+  const skippedFiles = Number(metrics.skippedFiles || 0);
+  const recycleRequested = Boolean(metrics.recycleRequested);
+  const recycleEmptied = Boolean(metrics.recycleEmptied);
+
+  if (targetId === 'f-temp-recycle') {
+    return recycleEmptied
+      ? { ok: true, partial: false, error: null }
+      : { ok: false, partial: false, error: 'Could not empty Windows Recycle Bin.' };
+  }
+
+  if (targetId === 'all') {
+    if (recycleRequested && !recycleEmptied) {
+      return {
+        ok: false,
+        partial: removedFiles > 0,
+        error:
+          removedFiles > 0
+            ? 'Some temporary files were removed, but emptying Windows Recycle Bin failed.'
+            : 'Could not empty Windows Recycle Bin and no temporary files were removed.',
+      };
+    }
+    if (skippedFiles > 0 && (removedFiles > 0 || recycleEmptied)) {
+      return {
+        ok: false,
+        partial: true,
+        error: `Partially cleaned: ${removedFiles} items removed, ${skippedFiles} locked or skipped.`,
+      };
+    }
+    if (removedFiles === 0 && !(recycleRequested && recycleEmptied)) {
+      return {
+        ok: false,
+        partial: false,
+        error: 'No enumerated files could be deleted (files may be locked or already cleaned).',
+      };
+    }
+    return { ok: true, partial: false, error: null };
+  }
+
+  // Single folder target (f-temp-win, f-temp-shader)
+  if (removedFiles > 0 && skippedFiles === 0) {
+    return { ok: true, partial: false, error: null };
+  }
+  if (removedFiles > 0 && skippedFiles > 0) {
+    return {
+      ok: false,
+      partial: true,
+      error: `Partially cleaned: ${removedFiles} files removed, ${skippedFiles} locked or skipped.`,
+    };
+  }
+  return {
+    ok: false,
+    partial: false,
+    error: 'No enumerated files could be deleted (files may be locked by running apps or already cleaned).',
+  };
+}
+
+/**
+ * Summarize a diagnostic category honestly.
  */
 function evaluateCategorySummary(modules) {
   const list = Array.isArray(modules) ? modules : [];
@@ -388,7 +427,7 @@ function evaluateCategorySummary(modules) {
 }
 
 /**
- * Fix 3: Escape XML characters for Windows Task Scheduler XML definitions.
+ * Escape XML characters for Windows Task Scheduler XML definitions.
  */
 function escapeXml(value) {
   return String(value || '')
@@ -420,15 +459,17 @@ const XML_TAG_TO_DAY = {
 };
 
 /**
- * Fix 3: Build valid Windows Task Scheduler XML supporting frequency, time, and AC-power constraint.
+ * Build valid Windows Task Scheduler XML supporting frequency, time, AC-power constraint,
+ * and optional HighestAvailable RunLevel when registered by an elevated Administrator.
  */
-function buildTaskSchedulerXml(schedule, execPath) {
+function buildTaskSchedulerXml(schedule, execPath, options = {}) {
   const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(schedule?.time24 || ''));
   const hours = timeMatch ? timeMatch[1] : '14';
   const minutes = timeMatch ? timeMatch[2] : '55';
   const startBoundary = `2026-01-01T${hours}:${minutes}:00`;
   const freq = schedule?.frequency === 'daily' || schedule?.frequency === 'monthly' ? schedule.frequency : 'weekly';
   const pluggedInOnly = Boolean(schedule?.pluggedInOnly);
+  const runHighest = Boolean(options?.runHighest);
 
   let scheduleBlock = '';
   if (freq === 'daily') {
@@ -456,6 +497,15 @@ function buildTaskSchedulerXml(schedule, execPath) {
       </ScheduleByWeek>`;
   }
 
+  const principalsBlock = runHighest
+    ? `  <Principals>
+    <Principal id="Author">
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+`
+    : '';
+
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -468,7 +518,7 @@ function buildTaskSchedulerXml(schedule, execPath) {
 ${scheduleBlock}
     </CalendarTrigger>
   </Triggers>
-  <Settings>
+${principalsBlock}  <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>${pluggedInOnly ? 'true' : 'false'}</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>${pluggedInOnly ? 'true' : 'false'}</StopIfGoingOnBatteries>
@@ -491,7 +541,9 @@ ${scheduleBlock}
 }
 
 /**
- * Fix 3: Parse Windows Task Scheduler XML output from `schtasks /Query /XML`.
+ * Item 4 fix: Parse Windows Task Scheduler XML output from `schtasks /Query /XML`.
+ * If <DisallowStartIfOnBatteries> is omitted, default pluggedInOnly to false (do NOT
+ * fabricate an AC-only restriction that was never declared in the task XML).
  */
 function parseTaskSchedulerXml(xmlText) {
   const xml = String(xmlText || '');
@@ -523,7 +575,7 @@ function parseTaskSchedulerXml(xmlText) {
   }
 
   const batteryMatch = /<DisallowStartIfOnBatteries>(true|false)<\/DisallowStartIfOnBatteries>/i.exec(xml);
-  const pluggedInOnly = batteryMatch ? batteryMatch[1].toLowerCase() === 'true' : true;
+  const pluggedInOnly = batteryMatch ? batteryMatch[1].toLowerCase() === 'true' : false;
   const enabledMatch = /<Settings>[\s\S]*?<Enabled>(true|false)<\/Enabled>/i.exec(xml);
   const enabled = enabledMatch ? enabledMatch[1].toLowerCase() === 'true' : true;
 
@@ -538,7 +590,40 @@ function parseTaskSchedulerXml(xmlText) {
 }
 
 /**
- * Fix 3: Pure schedule transition helper so failed create/delete preserves previous state.
+ * Item 4 fix: Fail-closed AC-power gate for headless scheduled scans.
+ * When pluggedInOnly is true, allow ONLY when PowerLineStatus explicitly returned 'Online'.
+ */
+function shouldRunOnCurrentPower(pluggedInOnly, powerQueryResult) {
+  if (!pluggedInOnly) {
+    return { allow: true, status: 'allowed', reason: 'ac-not-required' };
+  }
+  if (!powerQueryResult || powerQueryResult.ok !== true) {
+    return {
+      allow: false,
+      status: 'skipped-power-unknown',
+      reason: 'power-query-failed',
+    };
+  }
+  const normalized = String(powerQueryResult.stdout || '').trim().toLowerCase();
+  if (normalized === 'online') {
+    return { allow: true, status: 'allowed', reason: 'ac-online' };
+  }
+  if (normalized === 'offline') {
+    return {
+      allow: false,
+      status: 'skipped-on-battery',
+      reason: 'battery-offline',
+    };
+  }
+  return {
+    allow: false,
+    status: 'skipped-power-unknown',
+    reason: 'power-status-unverified',
+  };
+}
+
+/**
+ * Pure schedule transition helper so failed create/delete preserves previous state.
  */
 function applyScheduleTransition(prevSchedule, requestedSchedule, ipcResult) {
   if (ipcResult && ipcResult.ok === true) {
@@ -556,16 +641,12 @@ function applyScheduleTransition(prevSchedule, requestedSchedule, ipcResult) {
 }
 
 /**
- * Fix 9: Build standard Windows 10/11 StartupApproved\Run 12-byte REG_BINARY payload.
- * Byte 0: 0x02 = enabled, 0x03 = disabled.
- * Bytes 1..3: 0x00, 0x00, 0x00.
- * Bytes 4..11: 0x00..0x00 when enabled, or Windows FILETIME (64-bit little-endian) when disabled.
+ * Build standard Windows 10/11 StartupApproved\Run 12-byte REG_BINARY payload.
  */
 function buildStartupApprovedBytes(enabled, nowMs = Date.now()) {
   const buf = Buffer.alloc(12, 0);
   buf[0] = enabled ? 0x02 : 0x03;
   if (!enabled) {
-    // Convert Unix ms to Windows FILETIME (100-ns intervals since 1601-01-01)
     const EPOCH_DIFF_MS = 11644473600000n;
     const fileTime = (BigInt(Math.max(0, Math.floor(nowMs))) + EPOCH_DIFF_MS) * 10000n;
     buf.writeBigUInt64LE(fileTime, 4);
@@ -574,9 +655,7 @@ function buildStartupApprovedBytes(enabled, nowMs = Date.now()) {
 }
 
 /**
- * Fix 9: Interpret StartupApproved\Run binary bytes.
- * Windows treats an absent entry or even first byte (0x02 / 0x06) as enabled,
- * and odd first byte (0x03 / 0x07 / etc.) as disabled.
+ * Interpret StartupApproved\Run binary bytes.
  */
 function isStartupApprovedEnabled(bytes) {
   if (!bytes || bytes.length === 0) return true;
@@ -586,7 +665,7 @@ function isStartupApprovedEnabled(bytes) {
 }
 
 /**
- * Fix 14: Strict navigation allowlist for Electron webContents.
+ * Strict navigation allowlist for Electron webContents.
  */
 function isAllowedNavigationUrl(targetUrl, options = {}) {
   const raw = String(targetUrl || '').trim();
@@ -613,7 +692,6 @@ function isAllowedNavigationUrl(targetUrl, options = {}) {
   if (parsed.protocol === 'file:' && options.indexHtmlPath) {
     try {
       const expected = path.resolve(options.indexHtmlPath).toLowerCase();
-      // Convert file URL pathname to normalized path
       let targetPath = decodeURIComponent(parsed.pathname);
       if (/^\/[A-Za-z]:/.test(targetPath)) {
         targetPath = targetPath.slice(1);
@@ -629,7 +707,7 @@ function isAllowedNavigationUrl(targetUrl, options = {}) {
 }
 
 /**
- * Verify a child path strictly stays inside an allowed root directory (no path traversal).
+ * Lexical containment check (does not inspect filesystem reparse points).
  */
 function isPathInsideRoot(candidatePath, rootDir) {
   if (!candidatePath || !rootDir) return false;
@@ -638,6 +716,99 @@ function isPathInsideRoot(candidatePath, rootDir) {
   const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
   const normCand = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
   return normCand.startsWith(normRoot + path.sep);
+}
+
+/**
+ * Item 2 fix: Filesystem-verified realpath & intermediate symlink/junction containment check.
+ * Walks every path segment from rootDir down to candidatePath verifying NO intermediate
+ * directory (or final target) is a symbolic link/junction, AND verifies canonical realpath
+ * stays strictly inside realpath(rootDir).
+ */
+function verifyRealPathInsideRoot(candidatePath, rootDir, options = {}) {
+  const fsApi = options.fs || fs;
+  const expectDirectory = Boolean(options.expectDirectory);
+
+  if (!isPathInsideRoot(candidatePath, rootDir)) {
+    return { ok: false, reason: 'outside-root-lexical' };
+  }
+
+  const realpathFn =
+    typeof fsApi.realpathSync?.native === 'function'
+      ? fsApi.realpathSync.native
+      : fsApi.realpathSync;
+
+  let realRoot;
+  try {
+    realRoot = realpathFn(path.resolve(rootDir));
+  } catch {
+    return { ok: false, reason: 'root-unreadable' };
+  }
+
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const relative = path.relative(resolvedRoot, resolvedCandidate);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { ok: false, reason: 'outside-root-relative' };
+  }
+
+  // Walk each segment from resolvedRoot -> resolvedCandidate rejecting symlinks/junctions
+  const segments = relative.split(path.sep).filter(Boolean);
+  let cursor = resolvedRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]);
+    let st;
+    try {
+      st = fsApi.lstatSync(cursor);
+    } catch {
+      return { ok: false, reason: 'missing-or-unreadable' };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, reason: i < segments.length - 1 ? 'ancestor-reparse-point' : 'target-symlink' };
+    }
+
+    const isLast = i === segments.length - 1;
+    if (!isLast) {
+      if (!st.isDirectory()) {
+        return { ok: false, reason: 'ancestor-not-directory' };
+      }
+      // Verify canonical realpath of every intermediate directory stays inside realRoot
+      // (catches Windows NTFS directory junctions that lstat may report as directories)
+      try {
+        const realCursor = realpathFn(cursor);
+        if (!isPathInsideRoot(realCursor, realRoot)) {
+          return { ok: false, reason: 'ancestor-junction-escape' };
+        }
+      } catch {
+        return { ok: false, reason: 'ancestor-realpath-failed' };
+      }
+    } else if (expectDirectory) {
+      if (!st.isDirectory()) {
+        return { ok: false, reason: 'target-not-directory' };
+      }
+      try {
+        const realTarget = realpathFn(cursor);
+        if (!isPathInsideRoot(realTarget, realRoot)) {
+          return { ok: false, reason: 'target-junction-escape' };
+        }
+      } catch {
+        return { ok: false, reason: 'target-realpath-failed' };
+      }
+    } else {
+      if (!st.isFile()) {
+        return { ok: false, reason: 'target-not-file' };
+      }
+      try {
+        const realTarget = realpathFn(cursor);
+        if (!isPathInsideRoot(realTarget, realRoot)) {
+          return { ok: false, reason: 'target-realpath-escape' };
+        }
+      } catch {
+        return { ok: false, reason: 'target-realpath-failed' };
+      }
+    }
+  }
+
+  return { ok: true, reason: 'verified' };
 }
 
 module.exports = {
@@ -651,12 +822,15 @@ module.exports = {
   computeSystemCpuPercent,
   computeProcessCpuPercent,
   evaluateRepairOutcome,
+  evaluateDiskCleanOutcome,
   evaluateCategorySummary,
   buildTaskSchedulerXml,
   parseTaskSchedulerXml,
+  shouldRunOnCurrentPower,
   applyScheduleTransition,
   buildStartupApprovedBytes,
   isStartupApprovedEnabled,
   isAllowedNavigationUrl,
   isPathInsideRoot,
+  verifyRealPathInsideRoot,
 };

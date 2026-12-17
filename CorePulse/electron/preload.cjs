@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('corepulseDesktop', {
   isDesktop: true,
   platform: process.platform,
+  getPrivilegeStatus: () => ipcRenderer.invoke('corepulse:get-privilege-status'),
+  relaunchAsAdmin: () => ipcRenderer.invoke('corepulse:relaunch-as-admin'),
   scanSystem: () => ipcRenderer.invoke('corepulse:scan-system'),
   cancelScan: (scanId) => ipcRenderer.invoke('corepulse:cancel-scan', scanId),
   applyRepair: (payload) => ipcRenderer.invoke('corepulse:apply-repair', payload),

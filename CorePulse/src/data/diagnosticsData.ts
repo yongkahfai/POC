@@ -18,17 +18,9 @@ export const APP_ICON_SRC = new URL(
 ).href;
 
 /**
- * Fix 4: Modules that currently have no automated Windows scanner implemented.
- * Must always render as 'not-scanned' — never 'All clear', 'Healthy', or 'Checked'.
+ * All displayed modules now run real local Windows checks (0 unimplemented placeholders).
  */
-export const UNSCANNED_MODULE_IDS = new Set<string>([
-  'dns-routing',
-  'network-adapter',
-  'background-bandwidth',
-  'startup-threats',
-  'browser-hijackers',
-  'security-policies',
-]);
+export const UNSCANNED_MODULE_IDS = new Set<string>();
 
 export const CATEGORY_META: Record<
   CategoryId,
@@ -42,13 +34,13 @@ export const CATEGORY_META: Record<
   performance: {
     id: 'performance',
     title: 'PC Performance & Maintenance',
-    subtitle: 'Temporary files, broken shortcuts, event logs, and orphaned HKCU startup keys',
+    subtitle: 'Temporary files, broken shortcuts, pending updates, event logs, and orphaned HKCU startup keys',
     accentColor: '#38BDF8',
   },
   internet: {
     id: 'internet',
-    title: 'Browser & Network Checks',
-    subtitle: 'Chromium disk & code cache cleanup plus manual network check placeholders',
+    title: 'Browser Maintenance',
+    subtitle: 'Chromium local disk and code caches across Edge, Chrome, and Brave',
     accentColor: '#818CF8',
   },
   protection: {
@@ -60,7 +52,7 @@ export const CATEGORY_META: Record<
 };
 
 export const INITIAL_MODULES: DiagnosticModule[] = [
-  // PC PERFORMANCE
+  // PC PERFORMANCE (5 real checks)
   {
     id: 'accumulated-junk',
     category: 'performance',
@@ -74,7 +66,7 @@ export const INITIAL_MODULES: DiagnosticModule[] = [
     id: 'usability-issues',
     category: 'performance',
     title: 'Usability issues',
-    description: 'Verified broken Desktop and Start Menu shortcuts on local fixed drives.',
+    description: 'Verified broken Desktop and Start Menu shortcuts on ready fixed local drives.',
     iconKey: 'mouse',
     checkStatus: 'idle',
     findings: [],
@@ -106,7 +98,7 @@ export const INITIAL_MODULES: DiagnosticModule[] = [
     checkStatus: 'idle',
     findings: [],
   },
-  // INTERNET & BROWSER
+  // BROWSER MAINTENANCE (1 real check)
   {
     id: 'browser-bottlenecks',
     category: 'internet',
@@ -116,34 +108,7 @@ export const INITIAL_MODULES: DiagnosticModule[] = [
     checkStatus: 'idle',
     findings: [],
   },
-  {
-    id: 'dns-routing',
-    category: 'internet',
-    title: 'DNS cache diagnostics',
-    description: 'DNS cache entries are normal in Windows and are not auto-flagged. Use Gaming Boost to manually flush DNS if needed.',
-    iconKey: 'globe',
-    checkStatus: 'not-scanned',
-    findings: [],
-  },
-  {
-    id: 'network-adapter',
-    category: 'internet',
-    title: 'Network adapter diagnostics',
-    description: 'Automated adapter TCP/IP inspection is not implemented in this version.',
-    iconKey: 'wifi',
-    checkStatus: 'not-scanned',
-    findings: [],
-  },
-  {
-    id: 'background-bandwidth',
-    category: 'internet',
-    title: 'Background bandwidth audit',
-    description: 'Per-app background bandwidth auditing is not implemented in this version.',
-    iconKey: 'activity',
-    checkStatus: 'not-scanned',
-    findings: [],
-  },
-  // PROTECTION
+  // WINDOWS SECURITY POSTURE (1 real check)
   {
     id: 'defender-firewall',
     category: 'protection',
@@ -151,33 +116,6 @@ export const INITIAL_MODULES: DiagnosticModule[] = [
     description: 'Checks Windows Defender real-time protection, signature age, and Windows Firewall profiles.',
     iconKey: 'lock',
     checkStatus: 'idle',
-    findings: [],
-  },
-  {
-    id: 'startup-threats',
-    category: 'protection',
-    title: 'Startup malware heuristics',
-    description: 'Signature-based startup threat scanning is not implemented; rely on Windows Defender.',
-    iconKey: 'shield-alert',
-    checkStatus: 'not-scanned',
-    findings: [],
-  },
-  {
-    id: 'browser-hijackers',
-    category: 'protection',
-    title: 'Browser extension audit',
-    description: 'Automated browser extension policy auditing is not implemented in this version.',
-    iconKey: 'search-alert',
-    checkStatus: 'not-scanned',
-    findings: [],
-  },
-  {
-    id: 'security-policies',
-    category: 'protection',
-    title: 'UAC & BitLocker audit',
-    description: 'Automated UAC and BitLocker policy inspection is not implemented in this version.',
-    iconKey: 'shield-check',
-    checkStatus: 'not-scanned',
     findings: [],
   },
 ];

@@ -10,16 +10,20 @@ import {
   X,
 } from 'lucide-react';
 import { APP_ICON_SRC } from '../data/diagnosticsData';
-import { PerformanceProfileId, WorkspaceSection } from '../types/performance';
+import {
+  PerformanceProfileId,
+  PrivilegeStatus,
+  WorkspaceSection,
+} from '../types/performance';
 
 interface SidebarNavProps {
   activeSection: WorkspaceSection;
   onSelectSection: (section: WorkspaceSection) => void;
   unresolvedIssues: number;
-  activeProfile: PerformanceProfileId;
+  activeProfile: PerformanceProfileId | null;
   historyCount: number;
   undoCount: number;
-  isDesktop: boolean;
+  privilegeStatus: PrivilegeStatus;
   onOpenHistory: () => void;
   onOpenAbout: () => void;
   mobileOpen: boolean;
@@ -83,7 +87,7 @@ export function SidebarNav({
   activeProfile,
   historyCount,
   undoCount,
-  isDesktop,
+  privilegeStatus,
   onOpenHistory,
   onOpenAbout,
   mobileOpen,
@@ -134,8 +138,8 @@ export function SidebarNav({
             metaText = String(unresolvedIssues);
             metaTone = 'text-[#FBBF24]';
           } else if (item.id === 'profiles') {
-            metaText = PROFILE_LABEL[activeProfile];
-            metaTone = 'text-[#7DD3FC]';
+            metaText = activeProfile ? PROFILE_LABEL[activeProfile] : '—';
+            metaTone = activeProfile ? 'text-[#7DD3FC]' : 'text-[#788395]';
           } else if (item.id === 'startup' && undoCount > 0) {
             metaText = String(undoCount);
             metaTone = 'text-[#7DD3FC]';
@@ -226,7 +230,11 @@ export function SidebarNav({
         </button>
 
         <div className="px-3 pt-2 pb-1 text-[11px] text-[#647084]">
-          {isDesktop ? '100% Free · Offline Local Engine' : 'Browser Sample Preview Mode'}
+          {privilegeStatus === 'administrator'
+            ? 'Administrator · Offline Engine'
+            : privilegeStatus === 'standard'
+              ? 'Standard User · Limited Mode'
+              : 'Browser Sample Preview Mode'}
         </div>
       </div>
     </div>

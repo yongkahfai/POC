@@ -256,12 +256,12 @@ export function OverviewWorkspace({
                       <CheckCircle2 className="h-6 w-6 text-[#34D399] shrink-0" />
                     )}
                     {stats.unavailableCount > 0
-                      ? 'Scanned checks clear (some checks unavailable)'
-                      : 'No issues detected in scanned modules'}
+                      ? 'Checks clear (some unavailable)'
+                      : `All ${modules.length} checks passed`}
                   </h1>
                   <p className="mt-2 text-sm leading-relaxed text-[#A3B0C2]">
                     {lastResolvedSummary.fixedCount > 0
-                      ? `Resolved ${lastResolvedSummary.fixedCount} ${
+                      ? `Cleaned ${lastResolvedSummary.fixedCount} ${
                           lastResolvedSummary.fixedCount === 1 ? 'item' : 'items'
                         }${
                           lastResolvedSummary.reclaimedMB > 0
@@ -269,8 +269,8 @@ export function OverviewWorkspace({
                                 lastResolvedSummary.reclaimedMB
                               )}`
                             : ''
-                        }.${lastResolvedSummary.skippedCount > 0 ? ` ${lastResolvedSummary.skippedCount} skipped.` : ''}`
-                      : `Inspected ${filesScanned.toLocaleString()} items across ${stats.scannedCount} scanned modules (${stats.notScannedCount} placeholder modules not scanned${stats.unavailableCount > 0 ? `, ${stats.unavailableCount} unavailable` : ''}).`}
+                        }.${lastResolvedSummary.skippedCount > 0 ? ` ${lastResolvedSummary.skippedCount} partial or skipped.` : ''}`
+                      : `Inspected ${filesScanned.toLocaleString()} items across ${stats.scannedCount} of ${modules.length} checks${stats.unavailableCount > 0 ? ` (${stats.unavailableCount} unavailable under current permissions)` : ''}.`}
                   </p>
                 </>
               )}
@@ -368,14 +368,15 @@ export function OverviewWorkspace({
 
         <div className="rounded-xl border border-white/[0.08] bg-[#161920] p-4">
           <div className="text-xs font-medium text-[#8B95A5]">
-            Modules Scanned
+            Checks Completed
           </div>
           <div className="mt-2 font-mono text-xl font-semibold text-white tabular-nums">
             {scanPhase === 'idle' ? '—' : `${stats.scannedCount} / ${modules.length}`}
           </div>
           <div className="mt-1 text-[11px] text-[#788395]">
-            {stats.notScannedCount} not implemented
-            {stats.unavailableCount > 0 ? ` · ${stats.unavailableCount} unavailable` : ''}
+            {stats.unavailableCount > 0
+              ? `${stats.unavailableCount} unavailable`
+              : 'All displayed checks run locally'}
           </div>
         </div>
 

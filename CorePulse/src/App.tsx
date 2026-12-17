@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Info, Menu } from 'lucide-react';
+import { Info, Loader2, Menu, ShieldAlert } from 'lucide-react';
 import { BatteryWorkspace } from './components/BatteryWorkspace';
 import { LiveMonitorWorkspace } from './components/LiveMonitorWorkspace';
 import {
@@ -60,7 +60,7 @@ export default function App() {
         activeProfile={store.activeProfile}
         historyCount={store.history.length + store.scheduledHistory.length}
         undoCount={store.undoLog.filter((u) => u.canUndo && !u.undone).length}
-        isDesktop={store.isDesktop}
+        privilegeStatus={store.privilegeStatus}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenAbout={() => setAboutOpen(true)}
         mobileOpen={mobileNavOpen}
@@ -96,8 +96,39 @@ export default function App() {
           </div>
         </header>
 
-        {/* Fix 8: Explicit Sample Preview Mode Banner in Browser Preview */}
-        {!store.isDesktop && (
+        {/* Standard User Elevation Fallback Banner (Desktop Windows without Admin) */}
+        {store.privilegeStatus === 'standard' && (
+          <div className="border-b border-[#F59E0B]/30 bg-[#231B0F] px-4 py-2.5 sm:px-8">
+            <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3 text-xs text-[#FDE68A]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+                <span>
+                  <strong>Running as Standard User:</strong> System temp cleanup,
+                  Windows Defender updates, Task Scheduler changes, and elevated
+                  process controls may be restricted until elevated.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={store.relaunchBusy}
+                onClick={store.relaunchAsAdmin}
+                className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-[#F59E0B]/45 bg-[#F59E0B]/15 px-3 py-1.5 text-xs font-semibold text-[#FEF3C7] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F59E0B]/25 disabled:opacity-50"
+              >
+                {store.relaunchBusy ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Requesting UAC...
+                  </>
+                ) : (
+                  'Restart as Administrator'
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Explicit Sample Preview Mode Banner in Browser Preview */}
+        {store.privilegeStatus === 'preview' && (
           <div className="border-b border-[#F59E0B]/25 bg-[#201A10] px-4 py-2.5 sm:px-8">
             <div className="mx-auto flex max-w-[1160px] items-center gap-2.5 text-xs text-[#FDE68A]">
               <Info className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
@@ -105,7 +136,7 @@ export default function App() {
                 <strong>Sample Preview Mode (Browser):</strong> Metrics, charts,
                 findings, and cleanup actions shown here are sample data only and
                 do not read or modify files on your computer. Run the Windows
-                desktop app for live local diagnostics.
+                desktop app as Administrator for full local diagnostics.
               </span>
             </div>
           </div>
@@ -141,6 +172,7 @@ export default function App() {
           {store.activeSection === 'profiles' && (
             <ProfilesWorkspace
               activeProfile={store.activeProfile}
+              activeProfileLabel={store.activeProfileLabel}
               profileApplying={store.profileApplying}
               onApplyProfile={store.applyPerformanceProfile}
             />

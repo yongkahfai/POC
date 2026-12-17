@@ -23,6 +23,7 @@ import {
   ModuleCheckStatus,
   PendingConfirmation,
   PerformanceProfileId,
+  PrivilegeStatus,
   ProofMetrics,
   ScanHistoryEntry,
   ScanPhase,
@@ -134,8 +135,19 @@ export function usePerformanceStore() {
   });
   const [monitorPaused, setMonitorPaused] = useState(false);
 
-  // Differentiator 1: Performance Profiles
-  const [activeProfile, setActiveProfile] = useState<PerformanceProfileId>('work');
+  // Windows Administrator privilege state (Administrator vs Standard User vs Browser Preview)
+  const [privilegeStatus, setPrivilegeStatus] = useState<PrivilegeStatus>(() =>
+    isDesktop ? 'standard' : 'preview'
+  );
+  const [relaunchBusy, setRelaunchBusy] = useState(false);
+
+  // Differentiator 1: Performance Profiles (null when unreadable on desktop)
+  const [activeProfile, setActiveProfile] = useState<PerformanceProfileId | null>(() =>
+    isDesktop ? null : 'work'
+  );
+  const [activeProfileLabel, setActiveProfileLabel] = useState<string | null>(() =>
+    isDesktop ? null : 'Balanced Work'
+  );
   const [profileApplying, setProfileApplying] = useState<PerformanceProfileId | null>(null);
 
   // Differentiator 2: Battery Health
@@ -382,7 +394,8 @@ export function usePerformanceStore() {
 
     const hydrateAll = async () => {
       try {
-        const [realStartup, powerPlan, schedRes, schedHist] = await Promise.all([
+        const [priv, realStartup, powerPlan, schedRes, schedHist] = await Promise.all([
+          desktop.getPrivilegeStatus().catch(() => null),
           desktop.getStartupApps().catch(() => null),
           desktop.getPowerProfile().catch(() => null),
           desktop.getSchedule().catch(() => null),
@@ -390,6 +403,10 @@ export function usePerformanceStore() {
         ]);
 
         if (cancelled) return;
+
+        if (priv) {
+          setPrivilegeStatus(priv.isAdmin ? 'administrator' : 'standard');
+        }
 
         if (Array.isArray(realStartup)) {
           setStartupApps(realStartup);
@@ -401,7 +418,8 @@ export function usePerformanceStore() {
           }));
         }
 
-        if (powerPlan?.profileId) {
+        // Item 5 fix: Never fabricate Balanced when powercfg /getactivescheme failed
+        if (powerPlan?.ok && powerPlan.profileId) {
           const mapped: PerformanceProfileId =
             powerPlan.profileId === 'gaming-boost'
               ? 'gaming'
@@ -409,9 +427,15 @@ export function usePerformanceStore() {
                 ? 'battery'
                 : 'work';
           setActiveProfile(mapped);
+          setActiveProfileLabel(powerPlan.label);
+        } else if (powerPlan?.ok && powerPlan.label) {
+          setActiveProfile(null);
+          setActiveProfileLabel(powerPlan.label);
+        } else {
+          setActiveProfile(null);
+          setActiveProfileLabel(null);
         }
 
-        // Fix 3: Hydrate schedule strictly from Windows Task Scheduler
         if (schedRes?.exists && schedRes.schedule) {
           setSchedule(schedRes.schedule);
         } else {
@@ -741,8 +765,10 @@ export function usePerformanceStore() {
         pushToast(
           foundCount > 0
             ? `Scan finished on ${result.hostname || 'this PC'} — ${foundCount} finding${foundCount === 1 ? '' : 's'} detected.${unavailableTotal > 0 ? ` (${unavailableTotal} check unavailable)` : ''}`
-            : `Scan finished on ${result.hostname || 'this PC'} — no issues detected in scanned modules.${unavailableTotal > 0 ? ` (${unavailableTotal} check unavailable)` : ''}`,
-          foundCount > 0 ? 'info' : 'success'
+            : unavailableTotal > 0
+              ? `Scan finished on ${result.hostname || 'this PC'} — no issues in readable checks, but ${unavailableTotal} check${unavailableTotal === 1 ? '' : 's'} could not be read.`
+              : `Scan finished on ${result.hostname || 'this PC'} — all ${realModules.length} checks passed.`,
+          foundCount > 0 ? 'info' : unavailableTotal > 0 ? 'warning' : 'success'
         );
       } catch {
         clearTimers();
@@ -856,6 +882,8 @@ export function usePerformanceStore() {
           }
 
           const fixedSet = new Set(result.fixedIds);
+          const partialMap = result.partialResults || {};
+          const partialKeys = Object.keys(partialMap);
           const remainingAfter = modules.reduce(
             (sum, m) =>
               sum +
@@ -866,9 +894,15 @@ export function usePerformanceStore() {
           setModules((prev) =>
             prev.map((mod) => ({
               ...mod,
-              findings: mod.findings.map((f) =>
-                fixedSet.has(f.id) ? { ...f, resolved: true, selected: false } : f
-              ),
+              findings: mod.findings.map((f) => {
+                if (fixedSet.has(f.id)) {
+                  return { ...f, resolved: true, selected: false, partialSummary: undefined };
+                }
+                if (partialMap[f.id]) {
+                  return { ...f, resolved: false, partialSummary: partialMap[f.id] };
+                }
+                return f;
+              }),
             }))
           );
 
@@ -927,19 +961,24 @@ export function usePerformanceStore() {
           setScanPhase(remainingAfter === 0 ? 'healthy' : 'results');
           await hydrateDiskFromDesktop();
 
-          if (fixedSet.size === 0) {
+          if (fixedSet.size === 0 && partialKeys.length > 0) {
             pushToast(
-              `No items were fixed (${result.skippedIds.length} skipped — files may be locked by active apps or manual-only).`,
+              `Partially cleaned (${formatStorageMB(result.reclaimedMB)} freed) — some files remained locked by running apps and stay open.`,
               'warning'
             );
-          } else if (result.skippedIds.length > 0) {
+          } else if (fixedSet.size === 0) {
             pushToast(
-              `Fixed ${fixedSet.size} item${fixedSet.size === 1 ? '' : 's'} (${formatStorageMB(result.reclaimedMB)} freed); ${result.skippedIds.length} item${result.skippedIds.length === 1 ? '' : 's'} skipped.`,
+              `No items were fully cleaned (${result.skippedIds.length} skipped — files may be locked, drive offline, or manual-only).`,
+              'warning'
+            );
+          } else if (result.skippedIds.length > 0 || partialKeys.length > 0) {
+            pushToast(
+              `Cleaned ${fixedSet.size} item${fixedSet.size === 1 ? '' : 's'} (${formatStorageMB(result.reclaimedMB)} freed); ${result.skippedIds.length} item${result.skippedIds.length === 1 ? '' : 's'} partial or skipped.`,
               'warning'
             );
           } else {
             pushToast(
-              `Fixed ${fixedSet.size} item${fixedSet.size === 1 ? '' : 's'}${result.reclaimedMB > 0 ? ` and reclaimed ${formatStorageMB(result.reclaimedMB)}` : ''}.`,
+              `Cleaned ${fixedSet.size} item${fixedSet.size === 1 ? '' : 's'}${result.reclaimedMB > 0 ? ` and reclaimed ${formatStorageMB(result.reclaimedMB)}` : ''}.`,
               'success'
             );
           }
@@ -1014,6 +1053,7 @@ export function usePerformanceStore() {
         return;
       }
 
+      const hasRecycleBin = targets.some((t) => t.id === 'win-recycle-bin');
       const hasPermanentDelete = targets.some(
         (t) =>
           t.id === 'win-user-temp' ||
@@ -1022,15 +1062,22 @@ export function usePerformanceStore() {
           t.id === 'win-recycle-bin'
       );
 
+      const details = targets.map(
+        (t) => `${t.label} — ${t.impactLabel} (${t.location})`
+      );
+      if (hasRecycleBin) {
+        details.push(
+          'Recycle Bin notice: Emptying clears the ENTIRE current Windows Recycle Bin (including any items deleted after the scan).'
+        );
+      }
+
       setPendingConfirmation({
         kind: 'repair',
         title: `Confirm cleanup of ${targets.length} selected ${targets.length === 1 ? 'item' : 'items'}`,
         description: hasPermanentDelete
-          ? 'CorePulse does NOT create a Windows System Restore point. Disclosed temp/cache files and Recycle Bin contents will be permanently deleted, while locked files are skipped safely.'
+          ? 'CorePulse does NOT create a Windows System Restore point. Disclosed temp/cache files and the current Recycle Bin will be permanently deleted, while locked files are skipped safely.'
           : 'Review the exact findings below before applying changes to Windows.',
-        details: targets.map(
-          (t) => `${t.label} — ${t.impactLabel} (${t.location})`
-        ),
+        details,
         confirmLabel: isDesktop ? 'Confirm & Clean' : 'Confirm Sample Preview',
         destructive: hasPermanentDelete,
         payload: { findingIds: targets.map((t) => t.id) },
@@ -1103,14 +1150,15 @@ export function usePerformanceStore() {
             return;
           }
           setActiveProfile(profileId);
+          setActiveProfileLabel(profile.windowsPlan);
           recordUndoEntry({
             kind: 'power-profile',
             title: `Switched profile to ${profile.title}`,
             detail: res.dnsFlushed
               ? `${profile.windowsPlan} activated + DNS cache flushed.`
               : `${profile.windowsPlan} activated.`,
-            canUndo: previousProfile !== profileId,
-            payload: { previousProfile },
+            canUndo: previousProfile !== null && previousProfile !== profileId,
+            payload: previousProfile ? { previousProfile } : undefined,
           });
           pushToast(
             `${profile.title} active${res.dnsFlushed ? ' (DNS cache flushed)' : ''}.`,
@@ -1118,12 +1166,13 @@ export function usePerformanceStore() {
           );
         } else {
           setActiveProfile(profileId);
+          setActiveProfileLabel(profile.title);
           recordUndoEntry({
             kind: 'power-profile',
             title: `Sample preview profile: ${profile.title}`,
             detail: 'Browser preview only — Windows powercfg requires the desktop app.',
-            canUndo: previousProfile !== profileId,
-            payload: { previousProfile },
+            canUndo: previousProfile !== null && previousProfile !== profileId,
+            payload: previousProfile ? { previousProfile } : undefined,
           });
           pushToast(`Sample preview switched to ${profile.title}.`, 'info');
         }
@@ -1268,6 +1317,7 @@ export function usePerformanceStore() {
       if (desktop?.isDesktop) {
         const res = await desktop.cleanDiskTarget(targetId).catch(() => ({
           ok: false,
+          partial: false,
           error: 'Could not clean selected disk target.',
           freedGB: 0,
           freedMB: 0,
@@ -1275,7 +1325,23 @@ export function usePerformanceStore() {
           skippedFiles: 0,
         }));
 
+        if (res.freedMB > 0 || res.removedFiles > 0) {
+          setProofMetrics((prev) => ({
+            ...prev,
+            reclaimedMB: Number((prev.reclaimedMB + res.freedMB).toFixed(1)),
+            filesRemoved: prev.filesRemoved + res.removedFiles,
+          }));
+        }
+
         if (!res.ok) {
+          if (res.partial && res.removedFiles > 0) {
+            recordUndoEntry({
+              kind: 'file-cleanup',
+              title: `Partially cleaned ${label}`,
+              detail: `${formatStorageMB(res.freedMB)} freed (${res.removedFiles.toLocaleString()} removed). ${res.error || ''}`,
+              canUndo: false,
+            });
+          }
           pushToast(
             res.error || `No files could be removed from ${label}.`,
             'warning'
@@ -1283,12 +1349,6 @@ export function usePerformanceStore() {
           await hydrateDiskFromDesktop();
           return;
         }
-
-        setProofMetrics((prev) => ({
-          ...prev,
-          reclaimedMB: Number((prev.reclaimedMB + res.freedMB).toFixed(1)),
-          filesRemoved: prev.filesRemoved + res.removedFiles,
-        }));
 
         recordUndoEntry({
           kind: 'file-cleanup',
@@ -1342,16 +1402,29 @@ export function usePerformanceStore() {
         ?.folders.find((f) => f.id === folderId);
       if (!folder || !folder.cleanable || folder.cleaned) return;
 
+      const isRecycle = folder.id === 'f-temp-recycle';
+      const details = [
+        `Target: ${folder.path}`,
+        `Estimated cleanable size: ${folder.sizeGB.toFixed(2)} GB${folder.capHit ? ' (file scan cap reached)' : ''}`,
+      ];
+      if (isRecycle) {
+        details.push(
+          'Warning: Emptying permanently clears the ENTIRE current Windows Recycle Bin, including items deleted after the scan.'
+        );
+      }
+
       setPendingConfirmation({
         kind: 'disk-clean',
         title: `Clean ${folder.name}?`,
-        description:
-          'Files enumerated during the latest Drive C:\\ scan will be permanently deleted (CorePulse does not create a Windows System Restore point). Locked files are skipped safely.',
-        details: [
-          `Target: ${folder.path}`,
-          `Estimated cleanable size: ${folder.sizeGB.toFixed(2)} GB${folder.capHit ? ' (file scan cap reached)' : ''}`,
-        ],
-        confirmLabel: isDesktop ? 'Delete Enumerated Files' : 'Clear Sample Preview',
+        description: isRecycle
+          ? 'CorePulse will permanently empty the current Windows Recycle Bin (no System Restore point is created).'
+          : 'Files enumerated during the latest Drive C:\\ scan will be permanently deleted (CorePulse does not create a Windows System Restore point). Locked files are skipped safely.',
+        details,
+        confirmLabel: isDesktop
+          ? isRecycle
+            ? 'Empty Current Recycle Bin'
+            : 'Delete Enumerated Files'
+          : 'Clear Sample Preview',
         destructive: true,
         payload: { targetId: folder.id, label: folder.name },
       });
@@ -1363,11 +1436,12 @@ export function usePerformanceStore() {
     if (diskSummary.cleanableGB <= 0) return;
     setPendingConfirmation({
       kind: 'disk-clean',
-      title: 'Clean all measured temp, cache, and Recycle Bin items?',
+      title: 'Clean all measured temp, cache, and current Recycle Bin?',
       description:
-        'Only files enumerated during the latest Drive C:\\ inspection plus the Windows Recycle Bin will be permanently deleted. Locked files are skipped safely.',
+        'Enumerated temp/cache files from the latest Drive C:\\ scan AND the entire current Windows Recycle Bin (including items deleted after the scan) will be permanently deleted. Locked files are skipped safely.',
       details: [
         `Total measured cleanable size: ${diskSummary.cleanableGB.toFixed(2)} GB`,
+        'Emptying the Recycle Bin clears the entire current Windows Recycle Bin.',
         'CorePulse does not create a Windows System Restore point.',
       ],
       confirmLabel: isDesktop ? 'Confirm & Clean All' : 'Clear Sample Preview',
@@ -1526,8 +1600,30 @@ export function usePerformanceStore() {
     setPendingConfirmation(null);
   }, []);
 
+  const relaunchAsAdmin = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.isDesktop || relaunchBusy) return;
+    setRelaunchBusy(true);
+    try {
+      const res = await desktop.relaunchAsAdmin();
+      if (!res.ok) {
+        pushToast(
+          res.error || 'Administrator elevation was declined. Continuing as Standard User.',
+          'warning'
+        );
+      }
+    } catch {
+      pushToast('Could not request Windows Administrator elevation.', 'warning');
+    } finally {
+      setRelaunchBusy(false);
+    }
+  }, [pushToast, relaunchBusy]);
+
   return {
     isDesktop,
+    privilegeStatus,
+    relaunchBusy,
+    relaunchAsAdmin,
     activeSection,
     setActiveSection,
     scanPhase,
@@ -1555,6 +1651,7 @@ export function usePerformanceStore() {
     setMonitorPaused,
     requestEndProcess,
     activeProfile,
+    activeProfileLabel,
     profileApplying,
     applyPerformanceProfile,
     batteryReport,

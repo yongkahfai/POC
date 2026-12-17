@@ -221,7 +221,7 @@ test('schedule flags: parser defaults and failed transitions do not apply the re
   assert.equal(disabled.frequency, 'weekly');
   assert.equal(disabled.dayOfWeek, 'Wed');
   assert.equal(disabled.time24, '01:02');
-  assert.equal(disabled.pluggedInOnly, true);
+  assert.equal(disabled.pluggedInOnly, false);
 
   const prev = {
     enabled: true,
@@ -248,34 +248,40 @@ test('schedule flags: parser defaults and failed transitions do not apply the re
 });
 
 test('repair, category, process, and CPU rules cover the remaining branches', () => {
-  assert.deepEqual(
-    [...rules.UNSCANNED_MODULE_IDS].sort(),
-    [
-      'background-bandwidth',
-      'browser-hijackers',
-      'network-adapter',
-      'security-policies',
-      'startup-threats',
-    ]
-  );
-  // dns-routing is marked not-scanned in main.cjs, but it is not in this set.
-  assert.equal(rules.UNSCANNED_MODULE_IDS.has('dns-routing'), false);
+  assert.deepEqual([...rules.UNSCANNED_MODULE_IDS], []);
 
   const mapped = Object.values(rules.MODULE_CATEGORY_MAP).flat();
-  assert.equal(mapped.length, 13);
-  for (const id of rules.UNSCANNED_MODULE_IDS) {
+  assert.equal(mapped.length, 7);
+  for (const id of [
+    'accumulated-junk',
+    'usability-issues',
+    'windows-settings',
+    'system-errors',
+    'registry-errors',
+    'browser-bottlenecks',
+    'defender-firewall',
+  ]) {
     assert.ok(mapped.includes(id), id);
   }
-  assert.ok(mapped.includes('dns-routing'));
+  for (const removedPlaceholder of [
+    'dns-routing',
+    'network-adapter',
+    'background-bandwidth',
+    'startup-threats',
+    'browser-hijackers',
+    'security-policies',
+  ]) {
+    assert.equal(mapped.includes(removedPlaceholder), false, removedPlaceholder);
+  }
 
-  const defaultsNotScanned = rules.evaluateCategorySummary([
-    { id: 'startup-threats', findings: [] },
-    { id: 'browser-hijackers', findings: [] },
-    { id: 'security-policies', findings: [] },
+  const allNotScanned = rules.evaluateCategorySummary([
+    { id: 'mod-a', checkStatus: 'not-scanned', findings: [] },
+    { id: 'mod-b', checkStatus: 'not-scanned', findings: [] },
+    { id: 'mod-c', checkStatus: 'not-scanned', findings: [] },
   ]);
-  assert.equal(defaultsNotScanned.status, 'not-scanned');
-  assert.equal(defaultsNotScanned.isAllClear, false);
-  assert.equal(defaultsNotScanned.notScannedCount, 3);
+  assert.equal(allNotScanned.status, 'not-scanned');
+  assert.equal(allNotScanned.isAllClear, false);
+  assert.equal(allNotScanned.notScannedCount, 3);
 
   const attention = rules.evaluateCategorySummary([
     {
@@ -308,9 +314,25 @@ test('repair, category, process, and CPU rules cover the remaining branches', ()
 
   assert.deepEqual(rules.evaluateRepairOutcome('file-cleanup', { removedFiles: 0 }), {
     fixed: false,
+    partial: false,
     reason: 'no-files-removed',
   });
-  assert.equal(rules.evaluateRepairOutcome('file-cleanup', { removedFiles: 1 }).reason, 'cleaned');
+  assert.deepEqual(
+    rules.evaluateRepairOutcome('file-cleanup', { removedFiles: 2, skippedFiles: 1 }),
+    {
+      fixed: false,
+      partial: true,
+      reason: 'partially-cleaned',
+    }
+  );
+  assert.deepEqual(
+    rules.evaluateRepairOutcome('file-cleanup', { removedFiles: 1, skippedFiles: 0 }),
+    {
+      fixed: true,
+      partial: false,
+      reason: 'cleaned',
+    }
+  );
 
   assert.equal(
     rules.evaluateRepairOutcome('broken-shortcuts', {
@@ -352,14 +374,17 @@ test('repair, category, process, and CPU rules cover the remaining branches', ()
   assert.equal(rules.evaluateRepairOutcome('recycle-bin', { emptySucceeded: false }).reason, 'recycle-bin-failed');
   assert.deepEqual(rules.evaluateRepairOutcome('defender-update', { updated: false }), {
     fixed: false,
+    partial: false,
     reason: 'update-failed',
   });
   assert.deepEqual(rules.evaluateRepairOutcome('defender-update', { updated: true }), {
     fixed: true,
+    partial: false,
     reason: 'definitions-updated',
   });
   assert.deepEqual(rules.evaluateRepairOutcome('win-pending-reboot', {}), {
     fixed: false,
+    partial: false,
     reason: 'manual-only',
   });
 

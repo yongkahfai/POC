@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   BatteryCharging,
   Briefcase,
   Check,
@@ -11,7 +12,8 @@ import { PERFORMANCE_PROFILES } from '../data/diagnosticsData';
 import { PerformanceProfileId } from '../types/performance';
 
 interface ProfilesWorkspaceProps {
-  activeProfile: PerformanceProfileId;
+  activeProfile: PerformanceProfileId | null;
+  activeProfileLabel: string | null;
   profileApplying: PerformanceProfileId | null;
   onApplyProfile: (id: PerformanceProfileId) => void;
 }
@@ -30,12 +32,13 @@ function renderProfileIcon(id: PerformanceProfileId, active: boolean) {
 
 export function ProfilesWorkspace({
   activeProfile,
+  activeProfileLabel,
   profileApplying,
   onApplyProfile,
 }: ProfilesWorkspaceProps) {
-  const activeMeta =
-    PERFORMANCE_PROFILES.find((p) => p.id === activeProfile) ??
-    PERFORMANCE_PROFILES[1];
+  const activeMeta = activeProfile
+    ? PERFORMANCE_PROFILES.find((p) => p.id === activeProfile) ?? null
+    : null;
 
   return (
     <div className="space-y-6">
@@ -61,8 +64,22 @@ export function ProfilesWorkspace({
           <div className="rounded-xl border border-white/10 bg-[#11141B] px-4 py-3 shrink-0">
             <div className="text-[11px] text-[#788395]">Currently Active</div>
             <div className="mt-0.5 flex items-center gap-2 font-display text-sm font-semibold text-white">
-              <CheckCircle2 className="h-4 w-4 text-[#34D399]" />
-              {activeMeta.title}
+              {activeMeta ? (
+                <>
+                  <CheckCircle2 className="h-4 w-4 text-[#34D399]" />
+                  {activeMeta.title}
+                </>
+              ) : activeProfileLabel ? (
+                <>
+                  <CheckCircle2 className="h-4 w-4 text-[#7DD3FC]" />
+                  {activeProfileLabel}
+                </>
+              ) : (
+                <>
+                  <AlertCircle className="h-4 w-4 text-[#F59E0B]" />
+                  Unavailable (could not read)
+                </>
+              )}
             </div>
           </div>
         </div>
