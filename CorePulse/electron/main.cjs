@@ -1078,6 +1078,9 @@ async function runScheduledScanHeadless() {
 }
 
 function resolveAppIconPath() {
+  const packagedIcoPath = process.resourcesPath
+    ? path.join(process.resourcesPath, 'icon.ico')
+    : '';
   const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
   const fallbackIcon = path.join(
     __dirname,
@@ -1087,6 +1090,7 @@ function resolveAppIconPath() {
     'images',
     'corepulse_app_icon_1797490224351.jpg'
   );
+  if (packagedIcoPath && fs.existsSync(packagedIcoPath)) return packagedIcoPath;
   if (fs.existsSync(icoPath)) return icoPath;
   if (fs.existsSync(fallbackIcon)) return fallbackIcon;
   return undefined;
