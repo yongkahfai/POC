@@ -1,11 +1,8 @@
 'use strict';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const { runCommand, runPowerShell } = require('./run-command.cjs');
+const { runCommand } = require('./run-command.cjs');
 const {
   POWER_PLAN_GUIDS,
-  PROFILE_IDS,
   PROFILE_META,
   DEFAULT_PROFILE_LEVERS,
   isValidProfileId,
@@ -24,11 +21,8 @@ const GAME_MODE_REG_VALUE = 'AutoGameModeEnabled';
 const TRANSPARENCY_REG_PATH = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
 const TRANSPARENCY_REG_VALUE = 'EnableTransparency';
 
-let lastKnownPowerName = null;
-
 /**
  * Inspect the current Windows profile system state (power scheme, timeouts, registry).
- * @returns {Promise<Object>}
  */
 async function inspectProfileSystemStateImpl() {
   if (process.platform !== 'win32') {
@@ -53,15 +47,19 @@ async function inspectProfileSystemStateImpl() {
     runCommand('reg.exe', ['query', TRANSPARENCY_REG_PATH, '/v', TRANSPARENCY_REG_VALUE], 6000),
   ]);
 
-  const parsedScheme = schemeRes.ok ? parsePowercfgActiveScheme(schemeRes.stdout) : { guid: null, name: null, target: null };
+  const parsedScheme = schemeRes.ok
+    ? parsePowercfgActiveScheme(schemeRes.stdout)
+    : { guid: null, name: null, target: null };
   const video = videoRes.ok ? parsePowercfgTimeoutOutput(videoRes.stdout) : { acMin: null, dcMin: null };
   const sleep = sleepRes.ok ? parsePowercfgTimeoutOutput(sleepRes.stdout) : { acMin: null, dcMin: null };
-  const gameMode = parseRegDwordOutput(gameModeRes.stdout, GAME_MODE_REG_VALUE);
-  const transparency = parseRegDwordOutput(transpRes.stdout, TRANSPARENCY_REG_VALUE);
-
-  if (parsedScheme.name) {
-    lastKnownPowerName = parsedScheme.name;
-  }
+  const gameMode = parseRegDwordOutput(
+    gameModeRes.ok ? gameModeRes.stdout : `${gameModeRes.stderr || ''} ${gameModeRes.stdout || ''}`,
+    GAME_MODE_REG_VALUE
+  );
+  const transparency = parseRegDwordOutput(
+    transpRes.ok ? transpRes.stdout : `${transpRes.stderr || ''} ${transpRes.stdout || ''}`,
+    TRANSPARENCY_REG_VALUE
+  );
 
   return {
     ok: Boolean(parsedScheme.guid || video.acMin !== null || sleep.acMin !== null),
@@ -91,7 +89,9 @@ async function activatePowerSchemeGuid(guid, allowDuplicate = true) {
   let res = await runCommand('powercfg.exe', ['/setactive', guid], 8000);
   if (!res.ok && allowDuplicate && guid.toLowerCase() !== POWER_PLAN_GUIDS.balanced) {
     const dupRes = await runCommand('powercfg.exe', ['/duplicatescheme', guid], 8000);
-    const createdGuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(dupRes.stdout || '')?.[1];
+    const createdGuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
+      dupRes.stdout || ''
+    )?.[1];
     if (createdGuid) {
       res = await runCommand('powercfg.exe', ['/setactive', createdGuid], 8000);
     }
@@ -105,10 +105,10 @@ async function activatePowerSchemeGuid(guid, allowDuplicate = true) {
 }
 
 /**
- * Apply a REG_DWORD value.
+ * Apply a REG_DWORD value (preserves non-boolean DWORD values when restoring baseline).
  */
 async function applyRegDword(regPath, valueName, value) {
-  const num = value === 0 ? '0' : '1';
+  const num = Number.isInteger(value) && value >= 0 ? String(value) : value ? '1' : '0';
   const res = await runCommand(
     'reg.exe',
     ['add', regPath, '/v', valueName, '/t', 'REG_DWORD', '/d', num, '/f'],
@@ -151,52 +151,35 @@ async function executeQuickFlushDns(source = 'ui') {
 }
 
 /**
- * Build the profile service. Wraps profile functions with state management.
+ * Build the profile service with isolated instance state.
  */
 function createProfileService() {
   let profileOpBusy = false;
   let busyProfileId = null;
   let restoringBaseline = false;
+  let lastKnownPowerName = null;
 
   return {
-    /**
-     * Get whether a profile operation is busy.
-     */
     isBusy() {
       return profileOpBusy;
     },
 
-    /**
-     * Get the busy profile ID.
-     */
     getBusyProfileId() {
       return busyProfileId;
     },
 
-    /**
-     * Get whether baseline is being restored.
-     */
     isRestoringBaseline() {
       return restoringBaseline;
     },
 
-    /**
-     * Get last known power scheme name.
-     */
     getLastKnownPowerName() {
       return lastKnownPowerName;
     },
 
-    /**
-     * Set last known power scheme name.
-     */
     setLastKnownPowerName(name) {
       lastKnownPowerName = name;
     },
 
-    /**
-     * Inspect the current Windows profile system state.
-     */
     async inspectProfileSystemState() {
       const state = await inspectProfileSystemStateImpl();
       if (state.powerSchemeName) {
@@ -205,14 +188,6 @@ function createProfileService() {
       return state;
     },
 
-    /**
-     * Apply an optimization profile.
-     * @param {string} profileId
-     * @param {Object|null} requestedLevers
-     * @param {string} source - 'ui' or 'tray'
-     * @param {Object} deps - { saveProfileTrayState, notifyRenderer, showTrayNotification, rebuildTrayMenu }
-     * @returns {Promise<Object>}
-     */
     async applyOptimizationProfile(profileId, requestedLevers = null, source = 'ui', deps = {}) {
       if (process.platform !== 'win32') {
         return {
@@ -248,7 +223,8 @@ function createProfileService() {
       if (deps.rebuildTrayMenu) deps.rebuildTrayMenu();
 
       try {
-        const persisted = deps.loadProfileTrayState ? deps.loadProfileTrayState() : {};
+        const loaded = deps.loadProfileTrayState ? deps.loadProfileTrayState() : null;
+        const persisted = loaded && typeof loaded === 'object' ? loaded : {};
         const levers = sanitizeProfileLevers(
           profileId,
           requestedLevers || (persisted.customLevers && persisted.customLevers[profileId])
@@ -262,7 +238,7 @@ function createProfileService() {
         // Capture baseline once before first profile change
         let baseline = persisted.baseline || null;
         if (!baseline) {
-          const liveBefore = await inspectProfileSystemState();
+          const liveBefore = await this.inspectProfileSystemState();
           if (liveBefore.ok) {
             baseline = liveBefore;
           }
@@ -270,7 +246,9 @@ function createProfileService() {
 
         const steps = [];
         let persistentApplied = 0;
-        const markPersistentApplied = () => { persistentApplied += 1; };
+        const markPersistentApplied = () => {
+          persistentApplied += 1;
+        };
 
         // 1. Windows Power Plan
         if (levers.powerPlan.enabled) {
@@ -358,7 +336,11 @@ function createProfileService() {
 
         // 4. Visual Transparency Effects
         if (levers.transparency.enabled) {
-          const trRes = await applyRegDword(TRANSPARENCY_REG_PATH, TRANSPARENCY_REG_VALUE, levers.transparency.value ? 1 : 0);
+          const trRes = await applyRegDword(
+            TRANSPARENCY_REG_PATH,
+            TRANSPARENCY_REG_VALUE,
+            levers.transparency.value ? 1 : 0
+          );
           const trApplied = trRes.ok;
           if (trApplied) markPersistentApplied();
           steps.push({
@@ -380,7 +362,7 @@ function createProfileService() {
           });
         }
 
-        // 5. DNS flush (one-shot, doesn't count as persistent)
+        // 5. DNS flush (one-shot, does not count as persistent)
         if (levers.flushDns.enabled) {
           const dnsRes = await executeQuickFlushDns(source);
           steps.push({
@@ -401,9 +383,9 @@ function createProfileService() {
         }
 
         const summary = evaluateProfileApplyOutcome(steps);
-        const currentState = await inspectProfileSystemState();
+        const currentState = await this.inspectProfileSystemState();
 
-        const nextActiveProfileId = persistentApplied > 0 ? profileId : (persisted.activeProfileId || null);
+        const nextActiveProfileId = persistentApplied > 0 ? profileId : persisted.activeProfileId || null;
         const nextState = {
           ...persisted,
           activeProfileId: nextActiveProfileId,
@@ -489,12 +471,6 @@ function createProfileService() {
       }
     },
 
-    /**
-     * Restore the original Windows baseline.
-     * @param {string} source - 'ui' or 'tray'
-     * @param {Object} deps - { loadProfileTrayState, saveProfileTrayState, notifyRenderer, showTrayNotification, rebuildTrayMenu }
-     * @returns {Promise<Object>}
-     */
     async restoreProfileBaseline(source = 'ui', deps = {}) {
       if (process.platform !== 'win32') {
         return {
@@ -514,7 +490,8 @@ function createProfileService() {
         };
       }
 
-      const persisted = deps.loadProfileTrayState ? deps.loadProfileTrayState() : {};
+      const loaded = deps.loadProfileTrayState ? deps.loadProfileTrayState() : null;
+      const persisted = loaded && typeof loaded === 'object' ? loaded : {};
       if (!persisted.baseline) {
         return {
           ok: false,
@@ -549,7 +526,7 @@ function createProfileService() {
               label: op.label,
               status: res.ok ? 'applied' : 'failed',
               detail: res.ok
-                ? `Restored to ${op.minutes === 0 ? 'Never' : op.minutes + 'm'}`
+                ? `Restored to ${op.minutes === 0 ? 'Never' : `${op.minutes}m`}.`
                 : res.stderr || res.error || `Could not restore ${op.setting}.`,
               reversible: true,
             });
@@ -559,7 +536,7 @@ function createProfileService() {
               lever: op.lever,
               label: op.label,
               status: res.ok ? 'applied' : 'failed',
-              detail: res.ok ? `Restored to ${op.value === 1 ? 'On' : 'Off'}.` : res.error,
+              detail: res.ok ? `Restored to ${op.value === 0 ? 'Off' : op.value === 1 ? 'On' : op.value}.` : res.error,
               reversible: true,
             });
           } else if (op.kind === 'reg-dword-delete') {
@@ -575,7 +552,7 @@ function createProfileService() {
         }
 
         const summary = evaluateProfileApplyOutcome(steps);
-        const currentState = await inspectProfileSystemState();
+        const currentState = await this.inspectProfileSystemState();
 
         const nextState = {
           ...persisted,
@@ -590,8 +567,6 @@ function createProfileService() {
           return {
             ok: false,
             status: 'failed',
-            profileId,
-            profileTitle: PROFILE_META[profileId].title,
             appliedCount: summary.appliedCount,
             failedCount: summary.failedCount,
             skippedCount: summary.skippedCount,
@@ -599,7 +574,6 @@ function createProfileService() {
             currentState,
             baseline: persisted.baseline || null,
             activeProfileId: persisted.activeProfileId || null,
-            customLevers: nextCustomLevers,
             source,
             error: saveResult.error || 'Failed to persist profile state.',
           };
@@ -650,31 +624,22 @@ function createProfileService() {
       }
     },
 
-    /**
-     * Quick DNS flush wrapper.
-     */
     async flushDns(source = 'ui') {
       return executeQuickFlushDns(source);
     },
 
-    /**
-     * Get power plan GUIDs map.
-     */
     getPowerPlanGuids() {
       return { ...POWER_PLAN_GUIDS };
     },
 
-    /**
-     * Get profile metadata.
-     */
     getProfileMeta() {
       return { ...PROFILE_META };
     },
 
-    /**
-     * Get default profile levers.
-     */
-    getDefaultProfileLevers() {
+    getDefaultProfileLevers(profileId) {
+      if (profileId) {
+        return cloneDefaultLevers(profileId);
+      }
       return { ...DEFAULT_PROFILE_LEVERS };
     },
   };

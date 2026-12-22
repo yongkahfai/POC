@@ -1,9 +1,6 @@
 'use strict';
 
 const { runPowerShell } = require('./run-command.cjs');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const {
   buildStartupApprovedBytes,
   isStartupApprovedEnabled,
@@ -15,10 +12,6 @@ const {
  */
 function createStartupService() {
   return {
-    /**
-     * Get all user-level startup entries from HKCU\Run with StartupApproved state.
-     * @returns {Promise<Array<{id, name, command, publisher, category, approvedBytes, enabled}>>}
-     */
     async getStartupApps() {
       const disabledHex = buildStartupApprovedBytes(false).toString('hex');
 
@@ -123,12 +116,6 @@ function createStartupService() {
       }
     },
 
-    /**
-     * Toggle a startup entry's enabled state via StartupApproved\Run.
-     * @param {string} name - Registry value name
-     * @param {boolean} enable - Whether to enable
-     * @returns {Promise<{ok: boolean, enabled?: boolean, error?: string}>}
-     */
     async toggleStartupApp(name, enable) {
       if (!name || typeof name !== 'string' || !name.trim()) {
         return { ok: false, error: 'Invalid startup entry name.' };
@@ -169,12 +156,6 @@ function createStartupService() {
       };
     },
 
-    /**
-     * Restore a previously removed orphaned Run key.
-     * @param {string} name - Registry value name
-     * @param {string} command - Command value
-     * @returns {Promise<{ok: boolean}>}
-     */
     async restoreRunKey(name, command) {
       if (!name || typeof name !== 'string' || !command || typeof command !== 'string') {
         return { ok: false };

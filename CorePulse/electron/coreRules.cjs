@@ -1413,6 +1413,234 @@ function buildTrayTooltip(state = {}) {
   return 'CorePulse Smart Performance';
 }
 
+// ============================================================================
+// Filesystem Measurement, Cache Discovery & Safe Enumerated Cleanup Helpers
+// ============================================================================
+
+function formatMB(bytes) {
+  const num = Number(bytes || 0);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Number((num / (1024 * 1024)).toFixed(1));
+}
+
+function formatMBLabel(mb) {
+  const num = Number(mb || 0);
+  if (!Number.isFinite(num) || num <= 0) return '0 MB';
+  if (num >= 1024) {
+    return `${(num / 1024).toFixed(2)} GB`;
+  }
+  return `${Math.round(num)} MB`;
+}
+
+function getCrashDumpDirs() {
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const winDir = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    candidates.push(path.join(winDir, 'Temp'));
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'CrashDumps'));
+    }
+  }
+  return candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.lstatSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function getBrowserCacheDirs() {
+  const localAppData = process.env.LOCALAPPDATA;
+  if (process.platform !== 'win32' || !localAppData) {
+    return [];
+  }
+  const candidates = [
+    path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache', 'Cache_Data'),
+    path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'Code Cache'),
+    path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'Cache', 'Cache_Data'),
+    path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'Code Cache'),
+    path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'Default', 'Cache', 'Cache_Data'),
+    path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'Default', 'Code Cache'),
+  ];
+  return candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.lstatSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function measureDirectoryWithFiles(rootDir, maxEntries = 8000, options = {}) {
+  const fsApi = options.fs || fs;
+  const pathApi = options.path || path;
+  const platform = options.platform || process.platform;
+  const limit = Math.max(1, Number(maxEntries) || 8000);
+
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    return { bytes: 0, files: 0, filePaths: [], capHit: false, blockedRoot: false };
+  }
+
+  const rootCheck = verifySafeDirectoryRoot(rootDir, { fs: fsApi, path: pathApi, platform });
+  if (!rootCheck.ok) {
+    const isBlocked =
+      rootCheck.reason.includes('symlink') ||
+      rootCheck.reason.includes('junction') ||
+      rootCheck.reason.includes('reparse');
+    return { bytes: 0, files: 0, filePaths: [], capHit: false, blockedRoot: isBlocked };
+  }
+
+  let bytes = 0;
+  let files = 0;
+  let capHit = false;
+  const filePaths = [];
+  const stack = [{ dir: rootDir, depth: 0 }];
+
+  while (stack.length > 0) {
+    if (files >= limit) {
+      capHit = true;
+      break;
+    }
+    const current = stack.pop();
+    if (current.depth > 8) continue;
+
+    let entries;
+    try {
+      entries = fsApi.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (files >= limit) {
+        capHit = true;
+        break;
+      }
+      const fullPath = pathApi.join(current.dir, entry.name);
+      try {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          const dirCheck = verifyRealPathInsideRoot(fullPath, rootDir, {
+            fs: fsApi,
+            path: pathApi,
+            platform,
+            expectDirectory: true,
+          });
+          if (dirCheck.ok) {
+            stack.push({ dir: fullPath, depth: current.depth + 1 });
+          }
+        } else if (entry.isFile()) {
+          const fileCheck = verifyRealPathInsideRoot(fullPath, rootDir, {
+            fs: fsApi,
+            path: pathApi,
+            platform,
+          });
+          if (!fileCheck.ok) continue;
+          const stat = fsApi.lstatSync(fullPath);
+          if (stat.isSymbolicLink() || !stat.isFile()) continue;
+          bytes += stat.size;
+          files += 1;
+          filePaths.push(fullPath);
+        }
+      } catch {
+        // Skip unreadable or vanished entries
+      }
+    }
+  }
+
+  return { bytes, files, filePaths, capHit, blockedRoot: false };
+}
+
+function measureDirectoriesWithFiles(dirs, maxEntriesPerRoot = 8000, options = {}) {
+  const list = Array.isArray(dirs) ? dirs : [];
+  let bytes = 0;
+  let files = 0;
+  let capHit = false;
+  const filePaths = [];
+  const blockedRoots = [];
+
+  for (const dir of list) {
+    const res = measureDirectoryWithFiles(dir, maxEntriesPerRoot, options);
+    bytes += res.bytes;
+    files += res.files;
+    if (res.capHit) capHit = true;
+    if (res.blockedRoot) blockedRoots.push(dir);
+    for (const fp of res.filePaths) {
+      filePaths.push(fp);
+    }
+  }
+
+  return { bytes, files, filePaths, capHit, blockedRoots };
+}
+
+function deleteEnumeratedFiles(filePaths, allowedRoots, options = {}) {
+  const fsApi = options.fs || fs;
+  const pathApi = options.path || path;
+  const platform = options.platform || process.platform;
+
+  let freedBytes = 0;
+  let removedFiles = 0;
+  let alreadyGoneFiles = 0;
+  let skippedFiles = 0;
+  const remainingFiles = [];
+  const roots = Array.isArray(allowedRoots) ? allowedRoots.filter(Boolean) : [];
+  const list = Array.isArray(filePaths) ? filePaths : [];
+
+  for (const filePath of list) {
+    if (typeof filePath !== 'string' || !filePath) continue;
+
+    let matchingRoot = null;
+    let isAlreadyGone = false;
+    for (const root of roots) {
+      const check = verifyRealPathInsideRoot(filePath, root, {
+        fs: fsApi,
+        path: pathApi,
+        platform,
+      });
+      if (check.ok) {
+        matchingRoot = root;
+        break;
+      }
+      if (check.reason === 'already-gone') {
+        isAlreadyGone = true;
+      }
+    }
+
+    if (!matchingRoot) {
+      if (isAlreadyGone) {
+        alreadyGoneFiles += 1;
+      } else {
+        skippedFiles += 1;
+        remainingFiles.push(filePath);
+      }
+      continue;
+    }
+
+    try {
+      const lstat = fsApi.lstatSync(filePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        skippedFiles += 1;
+        remainingFiles.push(filePath);
+        continue;
+      }
+      const size = lstat.size;
+      fsApi.unlinkSync(filePath);
+      freedBytes += size;
+      removedFiles += 1;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        alreadyGoneFiles += 1;
+      } else {
+        skippedFiles += 1;
+        remainingFiles.push(filePath);
+      }
+    }
+  }
+
+  return { freedBytes, removedFiles, alreadyGoneFiles, skippedFiles, remainingFiles };
+}
+
 module.exports = {
   PROTECTED_PROCESS_NAMES,
   UNSCANNED_MODULE_IDS,
@@ -1455,4 +1683,11 @@ module.exports = {
   planBaselineRestoreSteps,
   shouldHideWindowOnClose,
   buildTrayTooltip,
+  formatMB,
+  formatMBLabel,
+  getCrashDumpDirs,
+  getBrowserCacheDirs,
+  measureDirectoryWithFiles,
+  measureDirectoriesWithFiles,
+  deleteEnumeratedFiles,
 };

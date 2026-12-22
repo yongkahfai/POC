@@ -1,33 +1,38 @@
 'use strict';
 
 const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
 const { runPowerShell } = require('./run-command.cjs');
 const {
   resolveRunCommandExecutable,
   evaluateRepairOutcome,
+  evaluateRecycleBinResult,
+  deleteEnumeratedFiles,
   formatMB,
   verifyRealPathInsideRoot,
 } = require('../coreRules.cjs');
+
+let shellRef = null;
+
+/**
+ * Set the Electron shell module reference (used for shell.trashItem).
+ */
+function setShell(shell) {
+  shellRef = shell;
+}
 
 /**
  * Build the repair service. Returns methods for applying per-finding repairs.
  */
 function createRepairService() {
-  // Reference to scan service for snapshot access
   let scanServiceRef = null;
-  let latestScanId = null;
 
   return {
     /**
      * Inject scan service reference for snapshot access.
      * @param {Object} scanService - Must have getSnapshot(scanId) method
-     * @param {number|null} latestId
      */
-    setScanService(scanService, latestId) {
+    setScanService(scanService) {
       scanServiceRef = scanService;
-      latestScanId = latestId;
     },
 
     /**
@@ -37,9 +42,17 @@ function createRepairService() {
      * @returns {Promise<Object>}
      */
     async applyRepair(findingIds, requestedScanId) {
-      const snapshot = scanServiceRef && typeof scanServiceRef.getSnapshot === 'function'
-        ? scanServiceRef.getSnapshot(requestedScanId)
-        : null;
+      const targetScanId =
+        typeof requestedScanId === 'number'
+          ? requestedScanId
+          : scanServiceRef && typeof scanServiceRef.getLatestScanId === 'function'
+            ? scanServiceRef.getLatestScanId()
+            : null;
+      const snapshot =
+        scanServiceRef && typeof scanServiceRef.getSnapshot === 'function'
+          ? scanServiceRef.getSnapshot(targetScanId)
+          : null;
+
       if (!snapshot) {
         return {
           ok: false,
@@ -62,199 +75,134 @@ function createRepairService() {
       let totalRemovedFiles = 0;
       let totalLockedFiles = 0;
 
-      try {
-        for (const id of findingIds) {
-          if (id === 'win-user-temp') {
-            const res = this.deleteFileCleanup(
-              snapshot.pending.userTempFiles,
-              [snapshot.userTempRoot]
-            );
-            snapshot.pending.userTempFiles = res.remainingFiles;
-            totalReclaimedBytes += res.freedBytes;
-            totalRemovedFiles += res.removedFiles;
-            totalLockedFiles += res.skippedFiles;
-            const outcome = evaluateRepairOutcome('file-cleanup', {
-              removedFiles: res.removedFiles,
-              alreadyGoneFiles: res.alreadyGoneFiles,
-              skippedFiles: res.skippedFiles,
-            });
-            if (outcome.fixed) {
-              fixedIds.push(id);
-            } else {
-              skippedIds.push(id);
-              if (outcome.partial) {
-                partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
-              }
+      for (const id of findingIds) {
+        if (id === 'win-user-temp') {
+          const res = deleteEnumeratedFiles(
+            snapshot.pending.userTempFiles,
+            [snapshot.userTempRoot]
+          );
+          snapshot.pending.userTempFiles = res.remainingFiles;
+          totalReclaimedBytes += res.freedBytes;
+          totalRemovedFiles += res.removedFiles;
+          totalLockedFiles += res.skippedFiles;
+          const outcome = evaluateRepairOutcome('file-cleanup', {
+            removedFiles: res.removedFiles,
+            alreadyGoneFiles: res.alreadyGoneFiles,
+            skippedFiles: res.skippedFiles,
+          });
+          if (outcome.fixed) {
+            fixedIds.push(id);
+          } else {
+            skippedIds.push(id);
+            if (outcome.partial) {
+              partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
             }
-          } else if (id === 'win-crash-dumps') {
-            const res = this.deleteFileCleanup(
-              snapshot.pending.crashFiles,
-              snapshot.crashRoots
-            );
-            snapshot.pending.crashFiles = res.remainingFiles;
-            totalReclaimedBytes += res.freedBytes;
-            totalRemovedFiles += res.removedFiles;
-            totalLockedFiles += res.skippedFiles;
-            const outcome = evaluateRepairOutcome('file-cleanup', {
-              removedFiles: res.removedFiles,
-              alreadyGoneFiles: res.alreadyGoneFiles,
-              skippedFiles: res.skippedFiles,
-            });
-            if (outcome.fixed) {
-              fixedIds.push(id);
-            } else {
-              skippedIds.push(id);
-              if (outcome.partial) {
-                partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
-              }
+          }
+        } else if (id === 'win-crash-dumps') {
+          const res = deleteEnumeratedFiles(
+            snapshot.pending.crashFiles,
+            snapshot.crashRoots
+          );
+          snapshot.pending.crashFiles = res.remainingFiles;
+          totalReclaimedBytes += res.freedBytes;
+          totalRemovedFiles += res.removedFiles;
+          totalLockedFiles += res.skippedFiles;
+          const outcome = evaluateRepairOutcome('file-cleanup', {
+            removedFiles: res.removedFiles,
+            alreadyGoneFiles: res.alreadyGoneFiles,
+            skippedFiles: res.skippedFiles,
+          });
+          if (outcome.fixed) {
+            fixedIds.push(id);
+          } else {
+            skippedIds.push(id);
+            if (outcome.partial) {
+              partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
             }
-          } else if (id === 'win-browser-cache') {
-            const res = this.deleteFileCleanup(
-              snapshot.pending.browserFiles,
-              snapshot.browserRoots
-            );
-            snapshot.pending.browserFiles = res.remainingFiles;
-            totalReclaimedBytes += res.freedBytes;
-            totalRemovedFiles += res.removedFiles;
-            totalLockedFiles += res.skippedFiles;
-            const outcome = evaluateRepairOutcome('file-cleanup', {
-              removedFiles: res.removedFiles,
-              alreadyGoneFiles: res.alreadyGoneFiles,
-              skippedFiles: res.skippedFiles,
-            });
-            if (outcome.fixed) {
-              fixedIds.push(id);
-            } else {
-              skippedIds.push(id);
-              if (outcome.partial) {
-                partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
-              }
+          }
+        } else if (id === 'win-browser-cache') {
+          const res = deleteEnumeratedFiles(
+            snapshot.pending.browserFiles,
+            snapshot.browserRoots
+          );
+          snapshot.pending.browserFiles = res.remainingFiles;
+          totalReclaimedBytes += res.freedBytes;
+          totalRemovedFiles += res.removedFiles;
+          totalLockedFiles += res.skippedFiles;
+          const outcome = evaluateRepairOutcome('file-cleanup', {
+            removedFiles: res.removedFiles,
+            alreadyGoneFiles: res.alreadyGoneFiles,
+            skippedFiles: res.skippedFiles,
+          });
+          if (outcome.fixed) {
+            fixedIds.push(id);
+          } else {
+            skippedIds.push(id);
+            if (outcome.partial) {
+              partialResults[id] = { removed: res.removedFiles, skipped: res.skippedFiles };
             }
-          } else if (id === 'win-recycle-bin' && process.platform === 'win32') {
-            const binRes = await this.emptyLiveRecycleBin();
-            const outcome = evaluateRepairOutcome('recycle-bin', {
-              emptySucceeded: binRes.emptied,
-            });
-            if (outcome.fixed) {
-              totalReclaimedBytes += binRes.freedBytes;
-              totalRemovedFiles += binRes.removedCount;
-              fixedIds.push(id);
-            } else {
-              skippedIds.push(id);
-            }
-          } else if (id === 'win-broken-shortcuts') {
-            const res = await this.repairBrokenShortcuts(snapshot.brokenShortcuts);
-            totalRemovedFiles += res.removedCount;
-            totalLockedFiles += res.failedDeletes;
-            const outcome = evaluateRepairOutcome('broken-shortcuts', {
-              eligibleChecked: res.eligibleChecked,
-              removedCount: res.removedCount,
-              noLongerBrokenCount: res.noLongerBrokenCount,
-              failedDeletes: res.failedDeletes,
-            });
-            if (outcome.fixed) fixedIds.push(id);
-            else skippedIds.push(id);
-          } else if (id === 'win-invalid-run-keys' && process.platform === 'win32') {
-            const res = await this.repairInvalidRunKeys(snapshot.invalidRunKeys);
-            totalRemovedFiles += res.removedCount;
-            removedRunKeys.push(...res.removedRunKeys);
-            const outcome = evaluateRepairOutcome('invalid-run-keys', {
-              targetCount: res.targetCount,
-              verifiedAbsentCount: res.verifiedAbsentCount,
-              readFailures: res.readFailures,
-            });
-            if (outcome.fixed) fixedIds.push(id);
-            else skippedIds.push(id);
-          } else if (id === 'win-defender-update' && process.platform === 'win32') {
-            const res = await this.updateDefender();
-            const outcome = evaluateRepairOutcome('defender-update', {
-              updated: res.updated,
-            });
-            if (outcome.fixed) fixedIds.push(id);
-            else skippedIds.push(id);
+          }
+        } else if (id === 'win-recycle-bin' && process.platform === 'win32') {
+          const binRes = await this.emptyLiveRecycleBin();
+          const outcome = evaluateRepairOutcome('recycle-bin', {
+            emptySucceeded: binRes.emptied,
+          });
+          if (outcome.fixed) {
+            totalReclaimedBytes += binRes.freedBytes;
+            totalRemovedFiles += binRes.removedCount;
+            fixedIds.push(id);
           } else {
             skippedIds.push(id);
           }
-        }
-
-        return {
-          ok: true,
-          fixedIds,
-          skippedIds,
-          partialResults,
-          reclaimedMB: formatMB(totalReclaimedBytes),
-          removedFiles: totalRemovedFiles,
-          lockedFiles: totalLockedFiles,
-          removedRunKeys,
-        };
-      } finally {
-        // Snapshot mutations are intentional; no cleanup needed here
-      }
-    },
-
-    /**
-     * Delete enumerated files from a safe root.
-     */
-    deleteFileCleanup(filePaths, allowedRoots) {
-      let freedBytes = 0;
-      let removedFiles = 0;
-      let alreadyGoneFiles = 0;
-      let skippedFiles = 0;
-      const remainingFiles = [];
-      const roots = Array.isArray(allowedRoots) ? allowedRoots.filter(Boolean) : [];
-
-      for (const filePath of filePaths) {
-        if (typeof filePath !== 'string' || !filePath) continue;
-
-        let matchingRoot = null;
-        let isAlreadyGone = false;
-        for (const root of roots) {
-          const check = verifyRealPathInsideRoot(filePath, root);
-          if (check.ok) {
-            matchingRoot = root;
-            break;
-          }
-          if (check.reason === 'already-gone') {
-            isAlreadyGone = true;
-          }
-        }
-
-        if (!matchingRoot) {
-          if (isAlreadyGone) {
-            alreadyGoneFiles += 1;
-          } else {
-            skippedFiles += 1;
-            remainingFiles.push(filePath);
-          }
-          continue;
-        }
-
-        try {
-          const lstat = fs.lstatSync(filePath);
-          if (lstat.isSymbolicLink() || !lstat.isFile()) {
-            skippedFiles += 1;
-            remainingFiles.push(filePath);
-            continue;
-          }
-          const size = lstat.size;
-          fs.unlinkSync(filePath);
-          freedBytes += size;
-          removedFiles += 1;
-        } catch (err) {
-          if (err && err.code === 'ENOENT') {
-            alreadyGoneFiles += 1;
-          } else {
-            skippedFiles += 1;
-            remainingFiles.push(filePath);
-          }
+        } else if (id === 'win-broken-shortcuts') {
+          const res = await this.repairBrokenShortcuts(snapshot.brokenShortcuts || []);
+          totalRemovedFiles += res.removedCount;
+          totalLockedFiles += res.failedDeletes;
+          const outcome = evaluateRepairOutcome('broken-shortcuts', {
+            eligibleChecked: res.eligibleChecked,
+            removedCount: res.removedCount,
+            noLongerBrokenCount: res.noLongerBrokenCount,
+            failedDeletes: res.failedDeletes,
+          });
+          if (outcome.fixed) fixedIds.push(id);
+          else skippedIds.push(id);
+        } else if (id === 'win-invalid-run-keys' && process.platform === 'win32') {
+          const res = await this.repairInvalidRunKeys(snapshot.invalidRunKeys || []);
+          totalRemovedFiles += res.removedCount;
+          removedRunKeys.push(...res.removedRunKeys);
+          const outcome = evaluateRepairOutcome('invalid-run-keys', {
+            targetCount: res.targetCount,
+            verifiedAbsentCount: res.verifiedAbsentCount,
+            readFailures: res.readFailures,
+          });
+          if (outcome.fixed) fixedIds.push(id);
+          else skippedIds.push(id);
+        } else if (id === 'win-defender-update' && process.platform === 'win32') {
+          const res = await this.updateDefender();
+          const outcome = evaluateRepairOutcome('defender-update', {
+            updated: res.updated,
+          });
+          if (outcome.fixed) fixedIds.push(id);
+          else skippedIds.push(id);
+        } else {
+          skippedIds.push(id);
         }
       }
 
-      return { freedBytes, removedFiles, alreadyGoneFiles, skippedFiles, remainingFiles };
+      return {
+        ok: true,
+        fixedIds,
+        skippedIds,
+        partialResults,
+        reclaimedMB: formatMB(totalReclaimedBytes),
+        removedFiles: totalRemovedFiles,
+        lockedFiles: totalLockedFiles,
+        removedRunKeys,
+      };
     },
 
     /**
-     * Repair broken shortcuts with live drive re-verification.
+     * Repair broken shortcuts with live drive re-verification and safe Recycle Bin trashing.
      */
     async repairBrokenShortcuts(brokenShortcuts) {
       let eligibleChecked = 0;
@@ -330,7 +278,11 @@ function createRepairService() {
         }
 
         try {
-          await shellTrashItem(shortcutPath);
+          if (shellRef && typeof shellRef.trashItem === 'function') {
+            await shellRef.trashItem(shortcutPath);
+          } else {
+            fs.unlinkSync(shortcutPath);
+          }
           removedCount += 1;
         } catch {
           try {
@@ -363,8 +315,17 @@ function createRepairService() {
             $p = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
             $n = $env:CP_KEY_NAME
             try {
-              $v = Get-ItemPropertyValue -Path $p -Name $n -ErrorAction Stop
-              @{ exists = $true; value = [string]$v; readOk = $true } | ConvertTo-Json -Compress
+              if (-not (Test-Path -LiteralPath $p)) {
+                @{ exists = $false; value = ''; readOk = $true } | ConvertTo-Json -Compress
+              } else {
+                $item = Get-ItemProperty -LiteralPath $p -ErrorAction Stop
+                $prop = $item.PSObject.Properties[$n]
+                if ($null -eq $prop) {
+                  @{ exists = $false; value = ''; readOk = $true } | ConvertTo-Json -Compress
+                } else {
+                  @{ exists = $true; value = [string]$prop.Value; readOk = $true } | ConvertTo-Json -Compress
+                }
+              }
             } catch {
               $msg = $_.Exception.Message
               @{ exists = $false; value = ''; readOk = $false; error = $msg } | ConvertTo-Json -Compress
@@ -411,13 +372,9 @@ function createRepairService() {
             $p = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
             $n = $env:CP_KEY_NAME
             try {
-              Remove-ItemProperty -Path $p -Name $n -ErrorAction Stop
-              $stillThere = $true
-              try {
-                $null = Get-ItemPropertyValue -Path $p -Name $n -ErrorAction Stop
-              } catch {
-                $stillThere = $false
-              }
+              Remove-ItemProperty -LiteralPath $p -Name $n -ErrorAction Stop
+              $item = Get-ItemProperty -LiteralPath $p -ErrorAction Stop
+              $stillThere = ($null -ne $item.PSObject.Properties[$n])
               @{ removed = (-not $stillThere) } | ConvertTo-Json -Compress
             } catch {
               @{ removed = $false } | ConvertTo-Json -Compress
@@ -532,20 +489,7 @@ function createRepairService() {
       }
 
       try {
-        const parsed = JSON.parse(res.stdout);
-        const clearExecuted = Boolean(parsed.clearExecuted);
-        const clearSucceeded = Boolean(parsed.clearSucceeded);
-        const afterCount = Number(parsed.afterCount);
-        const emptied =
-          clearExecuted && clearSucceeded && Number.isFinite(afterCount) && afterCount === 0;
-        return {
-          emptied,
-          freedBytes: emptied ? Math.max(0, Number(parsed.beforeBytes || 0)) : 0,
-          removedCount: emptied ? Math.max(0, Number(parsed.beforeCount || 0)) : 0,
-          error: emptied
-            ? null
-            : parsed.error || 'Windows Recycle Bin could not be verified as emptied.',
-        };
+        return evaluateRecycleBinResult(JSON.parse(res.stdout));
       } catch {
         return {
           emptied: false,
@@ -556,16 +500,6 @@ function createRepairService() {
       }
     },
   };
-}
-
-let shellTrashItem = null;
-
-/**
- * Set the shell.trashItem reference from Electron's shell module.
- * @param {Object} shell - Electron shell module
- */
-function setShell(shell) {
-  shellTrashItem = shell;
 }
 
 module.exports = {

@@ -1,12 +1,11 @@
 'use strict';
 
 const os = require('node:os');
-const { runPowerShell } = require('./run-command.cjs');
+const { runPowerShell, sleep } = require('./run-command.cjs');
 const {
   computeSystemCpuPercent,
   computeProcessCpuPercent,
   isProtectedProcess,
-  normalizeProcessName,
 } = require('../coreRules.cjs');
 
 /**
@@ -20,10 +19,6 @@ function createTelemetryService() {
   let telemetrySampleSeq = 0;
 
   return {
-    /**
-     * Get a single telemetry sample (CPU, memory, disk, network, top processes).
-     * @returns {Promise<Object>}
-     */
     async getTelemetry() {
       const sampleSeq = ++telemetrySampleSeq;
       const cpuSnapA = os.cpus();
@@ -134,10 +129,6 @@ function createTelemetryService() {
       };
     },
   };
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 module.exports = {

@@ -2,7 +2,6 @@
 
 const os = require('node:os');
 const fs = require('node:fs');
-const path = require('node:path');
 const { runPowerShell } = require('./run-command.cjs');
 const {
   resolveRunCommandExecutable,
@@ -27,30 +26,16 @@ function createScanService() {
   let latestScanId = null;
 
   return {
-    /**
-     * Get the next scan ID and mark it active.
-     * @returns {number}
-     */
     nextScanId() {
       const id = nextScanSeq++;
       activeScanId = id;
       return id;
     },
 
-    /**
-     * Check if a scan has been cancelled.
-     * @param {number} scanId
-     * @returns {boolean}
-     */
     isCancelled(scanId) {
       return cancelledScanIds.has(scanId) || activeScanId !== scanId;
     },
 
-    /**
-     * Cancel a scan.
-     * @param {number} scanId
-     * @returns {{ok: boolean, cancelledScanId?: number}}
-     */
     cancelScan(scanId) {
       const targetId = typeof scanId === 'number' ? scanId : activeScanId;
       if (targetId !== null && targetId !== undefined) {
@@ -63,19 +48,10 @@ function createScanService() {
       return { ok: false };
     },
 
-    /**
-     * Clear cancelled state for a completed scan.
-     * @param {number} scanId
-     */
     clearCancelled(scanId) {
       cancelledScanIds.delete(scanId);
     },
 
-    /**
-     * Store a scan snapshot.
-     * @param {number} scanId
-     * @param {Object} snapshot
-     */
     storeSnapshot(scanId, snapshot) {
       scanSnapshots.set(scanId, Object.freeze(snapshot));
       latestScanId = scanId;
@@ -85,27 +61,14 @@ function createScanService() {
       }
     },
 
-    /**
-     * Get a stored scan snapshot.
-     * @param {number} scanId
-     * @returns {Object|null}
-     */
     getSnapshot(scanId) {
       return scanSnapshots.get(scanId) || null;
     },
 
-    /**
-     * Get the latest scan ID.
-     * @returns {number|null}
-     */
     getLatestScanId() {
       return latestScanId;
     },
 
-    /**
-     * Perform a full real Windows diagnostic scan across the 7 implemented modules.
-     * @returns {Promise<Object|null>} null if cancelled
-     */
     async performSystemScan(scanId) {
       const hostname = os.hostname();
       const findingsByModule = {
@@ -386,7 +349,6 @@ function createScanService() {
             const audit = JSON.parse(psRes.stdout);
             filesInspected += Number(audit.shortcutsInspected || 0);
 
-            // Recycle Bin
             if (audit.recycleOk && Number(audit.recycleCount || 0) > 0) {
               const recBytes = Number(audit.recycleBytes || 0);
               const recMB = Number(audit.recycleMB || formatMB(recBytes));
@@ -405,7 +367,6 @@ function createScanService() {
               });
             }
 
-            // Broken Shortcuts
             if (!audit.shortcutOk) {
               moduleStatuses['usability-issues'] = 'unavailable';
               moduleNotes['usability-issues'] = 'Could not read Desktop/Start Menu shortcuts.';
@@ -418,7 +379,6 @@ function createScanService() {
               if (brokenList.length > 0) {
                 snapshot.brokenShortcuts = brokenList;
                 const inspected = Number(audit.shortcutsInspected || 0);
-                // Shortcut inspection stops at 250 roots and results are capped at 25 entries.
                 const truncated = inspected >= 250 || brokenList.length >= 25;
                 findingsByModule['usability-issues'].push({
                   id: 'win-broken-shortcuts',
@@ -434,7 +394,6 @@ function createScanService() {
               }
             }
 
-            // Invalid HKCU Run Registry Entries
             if (!audit.runOk) {
               moduleStatuses['registry-errors'] = 'unavailable';
               moduleNotes['registry-errors'] = 'Could not read HKCU Run registry key.';
@@ -486,7 +445,6 @@ function createScanService() {
               }
             }
 
-            // Pending Reboot
             if (!audit.pendingRebootQueried) {
               moduleStatuses['windows-settings'] = 'unavailable';
             } else if (audit.pendingReboot) {
@@ -502,7 +460,6 @@ function createScanService() {
               });
             }
 
-            // System Errors
             if (!audit.eventsQueried) {
               moduleStatuses['system-errors'] = 'unavailable';
               moduleNotes['system-errors'] = 'System Event Log could not be read under current permissions.';
@@ -519,7 +476,6 @@ function createScanService() {
               });
             }
 
-            // Defender & Firewall
             const defenderOk = Boolean(audit.defenderQueried);
             const firewallOk = Boolean(audit.firewallQueried);
             if (!defenderOk || !firewallOk) {

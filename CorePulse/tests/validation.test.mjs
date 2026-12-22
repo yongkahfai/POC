@@ -11,7 +11,7 @@ const {
   applyOptimizationProfileSchema,
   cleanDiskTargetSchema,
   trashFileSchema,
-} = require('../electron/services/validation/schemas.js');
+} = require('../electron/services/validation/schemas.cjs');
 
 /**
  * Mirrors the validation helper used in electron/main.cjs so the tests
@@ -47,6 +47,13 @@ test('applyRepairSchema accepts valid payloads', () => {
   });
   assert.equal(withScanId.ok, true);
   assert.equal(withScanId.data.scanId, 7);
+
+  const withNullScanId = validatePayload(applyRepairSchema, {
+    findingIds: ['win-user-temp'],
+    scanId: null,
+  });
+  assert.equal(withNullScanId.ok, true);
+  assert.equal(withNullScanId.data.scanId, null);
 
   const emptyList = validatePayload(applyRepairSchema, { findingIds: [] });
   assert.equal(emptyList.ok, true);

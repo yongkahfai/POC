@@ -149,12 +149,15 @@ export function useAppStore() {
   } = profile;
 
   // ================= App-level state =================
+  const isDesktop = Boolean(getDesktopBridge()?.isDesktop);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('overview');
   const [privilegeStatus, setPrivilegeStatus] = useState<'administrator' | 'standard' | 'preview'>(
-    'standard'
+    () => (isDesktop ? 'standard' : 'preview')
   );
   const [relaunchBusy, setRelaunchBusy] = useState(false);
-  const [startupApps, setStartupApps] = useState<StartupApp[]>([]);
+  const [startupApps, setStartupApps] = useState<StartupApp[]>(() =>
+    isDesktop ? [] : SAMPLE_STARTUP_APPS
+  );
   const [proofMetrics, setProofMetrics] = useState<{
     beforeIssues: number | null;
     afterIssues: number | null;
@@ -163,22 +166,22 @@ export function useAppStore() {
     filesMovedToRecycleMB: number;
     startupDisabledCount: number;
     startupSavedSec: number | null;
-  }>({
+  }>(() => ({
     beforeIssues: null,
     afterIssues: null,
     reclaimedMB: 0,
     filesRemoved: 0,
     filesMovedToRecycleMB: 0,
-    startupDisabledCount: 0,
+    startupDisabledCount: isDesktop
+      ? 0
+      : SAMPLE_STARTUP_APPS.filter((a) => !a.enabled).length,
     startupSavedSec: null,
-  });
+  }));
   const [lastResolvedSummary, setLastResolvedSummary] = useState<{
     fixedCount: number;
     skippedCount: number;
     reclaimedMB: number;
   }>({ fixedCount: 0, skippedCount: 0, reclaimedMB: 0 });
-
-  const isDesktop = Boolean(getDesktopBridge()?.isDesktop);
 
   // ================= Refs =================
   const scanTimerRef = useRef<number | null>(null);
@@ -557,7 +560,7 @@ export function useAppStore() {
       }
       if (schedRes?.exists && schedRes.schedule) {
         setScheduleRaw(schedRes.schedule);
-      } else {
+      } else if (schedRes && schedRes.ok !== false && !schedRes.exists) {
         setScheduleRaw((prev) => ({ ...prev, enabled: false }));
       }
       log('wave1: privilege + schedule');

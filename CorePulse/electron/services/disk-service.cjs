@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runPowerShell, runCommand } = require('./run-command.cjs');
+const { runPowerShell } = require('./run-command.cjs');
 const {
   measureDirectoryWithFiles,
   measureDirectoriesWithFiles,
@@ -21,10 +21,8 @@ const MAX_SCAN_ENTRIES_PER_ROOT = 8000;
 
 /**
  * Build the disk service. Returns an object with disk info, clean, large files, trash methods.
- * Also maintains the diskSnapshotByTarget state.
  */
 function createDiskService() {
-  // Latest Disk Analyzer enumerated paths
   const diskSnapshotByTarget = {
     'f-temp-win': { files: [], roots: [], capHit: false },
     'f-temp-shader': { files: [], roots: [], capHit: false },
@@ -32,10 +30,6 @@ function createDiskService() {
   };
 
   return {
-    /**
-     * Get Drive C:\ breakdown and temp/cache/recycle measurements.
-     * @returns {Promise<Object|null>}
-     */
     async getDiskInfo() {
       if (process.platform !== 'win32') return null;
 
@@ -102,11 +96,6 @@ function createDiskService() {
       }
     },
 
-    /**
-     * Clean a disk target (temp folders and/or recycle bin).
-     * @param {string} targetId - 'f-temp-win', 'f-temp-shader', 'f-temp-recycle', or 'all'
-     * @returns {Promise<{ok, partial, error, freedGB, freedMB, removedFiles, skippedFiles}>}
-     */
     async cleanDiskTarget(targetId) {
       let freedBytes = 0;
       let removedFiles = 0;
@@ -165,11 +154,6 @@ function createDiskService() {
       };
     },
 
-    /**
-     * Scan for large files (>50MB) in user folders.
-     * @param {number} minSizeMB - Minimum size in MB
-     * @returns {Promise<{scannedCount: number, files: Array}>}
-     */
     async scanLargeFiles(minSizeMB = 50) {
       const thresholdBytes = Math.max(10, Number(minSizeMB) || 50) * 1024 * 1024;
       const home = os.homedir();
@@ -238,12 +222,6 @@ function createDiskService() {
       };
     },
 
-    /**
-     * Trash a file (move to Recycle Bin).
-     * @param {string} filePath
-     * @param {Object} shell - Electron shell (for trashItem/showItemInFolder)
-     * @returns {Promise<{ok, freedMB?, error?}>}
-     */
     async trashFile(filePath, shell) {
       if (typeof filePath !== 'string' || !filePath) {
         return { ok: false, error: 'Invalid file path.' };
@@ -273,12 +251,6 @@ function createDiskService() {
       }
     },
 
-    /**
-     * Show a file in its containing folder.
-     * @param {string} filePath
-     * @param {Object} shell - Electron shell
-     * @returns {Promise<{ok: boolean}>}
-     */
     showInFolder(filePath, shell) {
       if (typeof filePath !== 'string' || !filePath || !fs.existsSync(filePath)) {
         return { ok: false };
@@ -287,19 +259,12 @@ function createDiskService() {
       return { ok: true };
     },
 
-    /**
-     * Get the disk snapshot for a target (for testing/inspection).
-     */
     getSnapshot(targetId) {
       return diskSnapshotByTarget[targetId] || null;
     },
   };
 }
 
-/**
- * Re-measure the live Windows Recycle Bin right before emptying.
- * @returns {Promise<{emptied, freedBytes, removedCount, error}>}
- */
 async function emptyLiveRecycleBin() {
   if (process.platform !== 'win32') {
     return { emptied: false, freedBytes: 0, removedCount: 0, error: 'Unsupported OS' };
@@ -363,8 +328,7 @@ async function emptyLiveRecycleBin() {
   }
 
   try {
-    const parsed = JSON.parse(res.stdout);
-    return evaluateRecycleBinResult(parsed);
+    return evaluateRecycleBinResult(JSON.parse(res.stdout));
   } catch {
     return {
       emptied: false,

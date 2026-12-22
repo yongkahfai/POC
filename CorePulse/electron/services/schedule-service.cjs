@@ -9,19 +9,28 @@ const {
   parseTaskSchedulerXml,
   resolveHeadlessPowerRequirement,
   shouldRunOnCurrentPower,
-  escapeXml,
 } = require('../coreRules.cjs');
 
 const TASK_NAME = 'CorePulseSmartPerformanceScan';
 
 /**
- * Build the schedule service. Returns an object with query, get, set, and headless scan methods.
+ * Build the schedule service. Persists scheduled scan history inside app userData
+ * (never %TEMP%) so CorePulse's own temp cleanup cannot erase its history.
  */
-function createScheduleService() {
-  let scheduledHistory = [];
+function createScheduleService(options = {}) {
+  const getUserDataDir = typeof options.getUserDataDir === 'function' ? options.getUserDataDir : null;
 
-  const getScheduledHistoryPath = () =>
-    path.join(os.tmpdir(), 'corepulse-scheduled-history.json');
+  const getScheduledHistoryPath = () => {
+    try {
+      if (getUserDataDir) {
+        const dir = getUserDataDir();
+        if (dir) return path.join(dir, 'scheduled-scan-history.json');
+      }
+    } catch {
+      // Fallback below when invoked outside Electron runtime
+    }
+    return path.join(os.tmpdir(), 'corepulse-scheduled-history.json');
+  };
 
   function readScheduledHistory() {
     try {
@@ -40,25 +49,26 @@ function createScheduleService() {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const existing = readScheduledHistory();
       const updated = [entry, ...existing].slice(0, 25);
-      fs.writeFileSync(file, JSON.stringify(updated, null, 2), 'utf8');
-      scheduledHistory = updated;
+      const tmpFile = `${file}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(updated, null, 2), 'utf8');
+      fs.renameSync(tmpFile, file);
     } catch {
       // Non-fatal persistence error
     }
   }
 
   return {
-    /**
-     * Query Task Scheduler state for the CorePulse task.
-     * @returns {Promise<{exists: boolean, schedule: Object|null, error?: string}>}
-     */
     async queryTaskSchedulerState() {
       if (process.platform !== 'win32') {
         return { exists: false, schedule: null };
       }
       const res = await runCommand('schtasks.exe', ['/Query', '/TN', TASK_NAME, '/XML'], 10000);
       if (!res.ok || !res.stdout) {
-        return { exists: false, schedule: null, error: 'Task Scheduler query failed.' };
+        return {
+          exists: false,
+          schedule: null,
+          error: res.stderr || res.error || 'Task Scheduler query failed.',
+        };
       }
       const parsed = parseTaskSchedulerXml(res.stdout);
       if (!parsed) {
@@ -67,10 +77,6 @@ function createScheduleService() {
       return { exists: true, schedule: parsed };
     },
 
-    /**
-     * Get schedule state (for IPC handler).
-     * @returns {Promise<{ok: boolean, exists: boolean, schedule: Object|null, error?: string}>}
-     */
     async getSchedule() {
       const state = await this.queryTaskSchedulerState();
       return {
@@ -81,13 +87,6 @@ function createScheduleService() {
       };
     },
 
-    /**
-     * Set or remove the schedule (for IPC handler).
-     * @param {Object} schedule - { enabled, frequency, dayOfWeek, dayOfMonth, time24, pluggedInOnly }
-     * @param {boolean} isRunningAsAdmin - Whether the app is running as admin
-     * @param {string} execPath - Path to the executable for the scheduled task
-     * @returns {Promise<{ok: boolean, removed?: boolean, error?: string}>}
-     */
     async setSchedule(schedule, isRunningAsAdmin, execPath) {
       if (process.platform !== 'win32') {
         return { ok: false, error: 'Windows Task Scheduler is only available on Windows desktop.' };
@@ -95,7 +94,12 @@ function createScheduleService() {
 
       if (!schedule || !schedule.enabled) {
         const existing = await this.queryTaskSchedulerState();
-        if (existing.error) {
+        const combinedErr = String(existing.error || '').toLowerCase();
+        const notFound =
+          combinedErr.includes('cannot find') ||
+          combinedErr.includes('does not exist') ||
+          combinedErr.includes('file specified');
+        if (existing.error && !notFound) {
           return { ok: false, error: existing.error || 'Could not query Windows Task Scheduler.' };
         }
         if (!existing.exists) {
@@ -151,23 +155,12 @@ function createScheduleService() {
       }
     },
 
-    /**
-     * Get scheduled history.
-     * @returns {Promise<Array>}
-     */
     async getScheduledHistory() {
       return readScheduledHistory();
     },
 
-    /**
-     * Append a scheduled history entry.
-     */
     appendScheduledHistory,
 
-    /**
-     * Run a headless scheduled scan with AC power gating.
-     * @param {Function} performScan - Function that performs the scan and returns a result
-     */
     async runScheduledScanHeadless(performScan) {
       const startedAt = new Date().toISOString();
       try {

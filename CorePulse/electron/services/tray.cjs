@@ -1,27 +1,21 @@
 'use strict';
 
-const { app, Menu, nativeImage, Notification, shell, Tray } = require('electron');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+const { app, Menu, nativeImage, Notification, Tray } = require('electron');
+const { resolveAppIconPath } = require('./window.cjs');
 const {
   PROFILE_IDS,
   PROFILE_META,
   isValidProfileId,
   buildTrayTooltip,
-  shouldHideWindowOnClose,
-} = require('./coreRules.cjs');
-
-let appTray = null;
-let isQuitting = false;
+} = require('../coreRules.cjs');
 
 /**
  * Initialize the tray module with dependencies from the main process.
  * @param {Object} deps
- * @param {Object} deps.mainWindow - Electron BrowserWindow reference (getter)
+ * @param {Function} deps.mainWindow - Getter returning Electron BrowserWindow
  * @param {Function} deps.showMainWindow - Show/restore main window
- * @param {Object} deps.state - Mutable state object: { appTray, isQuitting, profileOpBusy, busyProfileId, restoringBaseline, lastKnownPowerName, isRunningAsAdmin }
- * @param {Object} deps.actions - Action callbacks: { executeOptimizationProfile, executeRestoreProfileBaseline, executeQuickFlushDns, loadProfileTrayState, saveProfileTrayState, notifyRenderer, rebuildTrayMenuRef }
+ * @param {Object} deps.state - Read-only state getters: { isQuitting, profileOpBusy, busyProfileId, restoringBaseline, lastKnownPowerName }
+ * @param {Object} deps.actions - Action callbacks: { executeOptimizationProfile, executeRestoreProfileBaseline, executeQuickFlushDns, loadProfileTrayState, saveProfileTrayState, notifyRenderer, requestQuit }
  */
 function initTray(deps) {
   const {
@@ -38,50 +32,20 @@ function initTray(deps) {
     loadProfileTrayState,
     saveProfileTrayState,
     notifyRenderer,
-    rebuildTrayMenuRef, // callback that main.cjs calls to rebuild after state changes
+    requestQuit,
   } = actions;
 
-  /**
-   * Resolve the tray icon path.
-   */
-  function resolveAppIconPath() {
-    const packagedIcoPath = process.resourcesPath
-      ? path.join(process.resourcesPath, 'icon.ico')
-      : '';
-    const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
-    const fallbackIcon = path.join(
-      __dirname,
-      '..',
-      'src',
-      'assets',
-      'images',
-      'corepulse_app_icon_1797490224351.jpg'
-    );
-    if (packagedIcoPath && fs.existsSync(packagedIcoPath)) return packagedIcoPath;
-    if (fs.existsSync(icoPath)) return icoPath;
-    if (fs.existsSync(fallbackIcon)) return fallbackIcon;
-    return undefined;
+  let appTray = null;
+
+  function readStateSafe() {
+    const raw = typeof loadProfileTrayState === 'function' ? loadProfileTrayState() : null;
+    return raw && typeof raw === 'object' ? raw : { minimizeToTrayOnClose: true };
   }
 
-  /**
-   * Get the profile tray state file path.
-   */
-  function getProfileTrayStatePath() {
-    try {
-      return path.join(app.getPath('userData'), 'profile-tray-state.json');
-    } catch {
-      return path.join(os.tmpdir(), 'corepulse-profile-tray-state.json');
-    }
-  }
-
-  /**
-   * Show a tray notification.
-   */
   function showTrayNotification(title, body) {
     try {
-      const tray = state.appTray;
-      if (tray && !tray.isDestroyed()) {
-        tray.displayBalloon({ title, content: body, noSound: true });
+      if (appTray && !appTray.isDestroyed() && process.platform === 'win32') {
+        appTray.displayBalloon({ title, content: body, noSound: true });
         return;
       }
       if (Notification.isSupported()) {
@@ -93,14 +57,11 @@ function initTray(deps) {
     }
   }
 
-  /**
-   * Hide window to tray.
-   */
   function hideWindowToTray() {
-    const win = mainWindow ? mainWindow() : null;
+    const win = typeof mainWindow === 'function' ? mainWindow() : null;
     if (!win || win.isDestroyed()) return;
     win.hide();
-    const stateObj = loadProfileTrayState();
+    const stateObj = readStateSafe();
     if (!stateObj.hasShownTrayHint) {
       saveProfileTrayState({ ...stateObj, hasShownTrayHint: true });
       showTrayNotification(
@@ -110,30 +71,27 @@ function initTray(deps) {
     }
   }
 
-  /**
-   * Destroy the tray icon.
-   */
   function destroyTray() {
-    if (state.appTray && !state.appTray.isDestroyed()) {
+    if (appTray && !appTray.isDestroyed()) {
       try {
-        state.appTray.destroy();
+        appTray.destroy();
       } catch {
         // Ignore tray teardown errors
       }
     }
-    state.appTray = null;
+    appTray = null;
   }
 
-  /**
-   * Rebuild the tray menu with current state.
-   */
   function rebuildTrayMenu() {
-    const tray = state.appTray;
-    if (!tray || tray.isDestroyed()) return;
+    if (!appTray || appTray.isDestroyed()) return;
 
-    const persisted = loadProfileTrayState();
-    const activeLabel = persisted.activeProfileId
-      ? `Active: ${PROFILE_META[persisted.activeProfileId].title}`
+    const persisted = readStateSafe();
+    const validActiveId = isValidProfileId(persisted.activeProfileId)
+      ? persisted.activeProfileId
+      : null;
+
+    const activeLabel = validActiveId
+      ? `Active: ${PROFILE_META[validActiveId].title}`
       : state.lastKnownPowerName
         ? `Windows Plan: ${state.lastKnownPowerName}`
         : 'Active: Original Baseline';
@@ -147,12 +105,17 @@ function initTray(deps) {
     const profileMenuItems = PROFILE_IDS.map((id) => ({
       label: PROFILE_META[id].title,
       type: 'radio',
-      checked: persisted.activeProfileId === id,
+      checked: validActiveId === id,
       enabled: !state.profileOpBusy,
       click: () => {
         executeOptimizationProfile(id, null, 'tray').catch(() => null);
       },
     }));
+
+    const minimizeChecked =
+      typeof persisted.minimizeToTrayOnClose === 'boolean'
+        ? persisted.minimizeToTrayOnClose
+        : true;
 
     const template = [
       { label: `CorePulse · ${statusHeader}`, enabled: false },
@@ -183,54 +146,72 @@ function initTray(deps) {
         label: 'Flush DNS Cache',
         enabled: !state.profileOpBusy,
         click: () => {
-          executeQuickFlushDns('tray').catch(() => null);
+          executeQuickFlushDns('tray')
+            .then((res) => {
+              if (typeof notifyRenderer === 'function') {
+                notifyRenderer('corepulse:profile-state-changed', {
+                  source: 'tray',
+                  kind: 'dns-flushed',
+                  result: res,
+                });
+              }
+              showTrayNotification(
+                res?.ok ? 'DNS Cache Flushed' : 'DNS Flush Failed',
+                res?.ok
+                  ? 'Windows DNS resolver cache cleared.'
+                  : res?.error || 'Could not flush Windows DNS resolver cache.'
+              );
+            })
+            .catch(() => null);
         },
       },
       { type: 'separator' },
       {
         label: 'Keep in Tray on Close',
         type: 'checkbox',
-        checked: persisted.minimizeToTrayOnClose,
+        checked: minimizeChecked,
         click: (menuItem) => {
           const next = {
-            ...loadProfileTrayState(),
+            ...readStateSafe(),
             minimizeToTrayOnClose: Boolean(menuItem.checked),
           };
           saveProfileTrayState(next);
           rebuildTrayMenu();
-          notifyRenderer('corepulse:profile-state-changed', {
-            source: 'tray',
-            kind: 'tray-prefs',
-            trayPrefs: { minimizeToTrayOnClose: next.minimizeToTrayOnClose },
-          });
+          if (typeof notifyRenderer === 'function') {
+            notifyRenderer('corepulse:profile-state-changed', {
+              source: 'tray',
+              kind: 'tray-prefs',
+              trayPrefs: { minimizeToTrayOnClose: next.minimizeToTrayOnClose },
+            });
+          }
         },
       },
       {
         label: 'Quit CorePulse',
         click: () => {
-          state.isQuitting = true;
           destroyTray();
-          app.quit();
+          if (typeof requestQuit === 'function') {
+            requestQuit();
+          } else {
+            app.quit();
+          }
         },
       },
     ];
 
-    tray.setToolTip(
+    appTray.setToolTip(
       buildTrayTooltip({
         busyProfileId: state.busyProfileId,
         restoringBaseline: state.restoringBaseline,
-        activeProfileId: persisted.activeProfileId,
+        activeProfileId: validActiveId,
         activePowerName: state.lastKnownPowerName,
       })
     );
-    tray.setContextMenu(Menu.buildFromTemplate(template));
+    appTray.setContextMenu(Menu.buildFromTemplate(template));
   }
 
-  /**
-   * Ensure the system tray exists (create if needed, rebuild if so).
-   */
   function ensureSystemTray() {
-    if (state.appTray && !state.appTray.isDestroyed()) {
+    if (appTray && !appTray.isDestroyed()) {
       rebuildTrayMenu();
       return;
     }
@@ -240,13 +221,17 @@ function initTray(deps) {
       if (process.platform !== 'win32' && !trayImage.isEmpty()) {
         trayImage = trayImage.resize({ width: 18, height: 18 });
       }
-      state.appTray = new Tray(trayImage);
-      state.appTray.on('click', () => showMainWindow());
-      state.appTray.on('double-click', () => showMainWindow());
+      appTray = new Tray(trayImage);
+      appTray.on('click', () => showMainWindow());
+      appTray.on('double-click', () => showMainWindow());
       rebuildTrayMenu();
     } catch {
-      state.appTray = null;
+      appTray = null;
     }
+  }
+
+  function hasActiveTray() {
+    return Boolean(appTray && !appTray.isDestroyed());
   }
 
   return {
@@ -255,8 +240,7 @@ function initTray(deps) {
     hideWindowToTray,
     destroyTray,
     showTrayNotification,
-    notifyRenderer,
-    getProfileTrayStatePath,
+    hasActiveTray,
   };
 }
 

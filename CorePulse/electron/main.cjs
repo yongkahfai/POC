@@ -2,60 +2,45 @@
 
 const { app, BrowserWindow, ipcMain, shell, Notification } = require('electron');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
 
 // ============================================================================
-// Service imports
+// Service imports (all CommonJS .cjs for compatibility with "type": "module")
 // ============================================================================
 
-const { createWindow, showMainWindow, getMainWindow, resolveAppIconPath } = require('./services/window.js');
-const { initTray } = require('./services/tray.js');
-const { createScanService } = require('./services/scan-service.js');
-const { createRepairService } = require('./services/repair-service.js');
-const { setShell: setRepairShell } = require('./services/repair-service.js');
-const { createProfileService } = require('./services/profile-service.js');
-const { createScheduleService } = require('./services/schedule-service.js');
-const { createDiskService } = require('./services/disk-service.js');
-const { createStartupService } = require('./services/startup-service.js');
-const { createTelemetryService } = require('./services/telemetry-service.js');
-const { registerPowerProfileIPC } = require('./services/power-service.js');
-const { runPowerShell } = require('./services/run-command.cjs');
+const { createWindow, showMainWindow, getMainWindow } = require('./services/window.cjs');
+const { initTray } = require('./services/tray.cjs');
+const { createScanService } = require('./services/scan-service.cjs');
+const { createRepairService, setShell: setRepairShell } = require('./services/repair-service.cjs');
+const { createProfileService } = require('./services/profile-service.cjs');
+const { createScheduleService } = require('./services/schedule-service.cjs');
+const { createDiskService } = require('./services/disk-service.cjs');
+const { createStartupService } = require('./services/startup-service.cjs');
+const { createTelemetryService } = require('./services/telemetry-service.cjs');
+const { createBatteryService } = require('./services/battery-service.cjs');
+const { registerPowerProfileIPC } = require('./services/power-service.cjs');
+const { runCommand, runPowerShell } = require('./services/run-command.cjs');
 
-// Pure functions still needed directly in main.cjs
+const {
+  applyRepairSchema,
+  setScheduleSchema,
+  endProcessSchema,
+  toggleStartupAppSchema,
+  applyOptimizationProfileSchema,
+  cleanDiskTargetSchema,
+  trashFileSchema,
+} = require('./services/validation/schemas.cjs');
+
+// Pure functions used directly in main.cjs
 const {
   isValidProfileId,
-  PROFILE_IDS,
-  PROFILE_META,
-  isValidPowerGuid,
+  sanitizeProfileLevers,
   shouldHideWindowOnClose,
-  buildTrayTooltip,
   normalizeProcessName,
   isProtectedProcess,
-  resolveRunCommandExecutable,
 } = require('./coreRules.cjs');
 
 const IS_WIN = process.platform === 'win32';
-
-// ============================================================================
-// Startup timing marks
-// ============================================================================
-
-const STARTUP_MARKS = {
-  appReady: null,
-  windowCreated: null,
-  trayCreated: null,
-  adminChecked: null,
-  profileInspected: null,
-  rendererHydrated: null,
-};
-function mark(name) {
-  STARTUP_MARKS[name] = process.hrtime.bigint();
-  try {
-    console.log(`[CorePulse startup] ${name}: ${Number(STARTUP_MARKS[name] - STARTUP_MARKS.appReady) / 1e6}ms`);
-  } catch {}
-}
 
 // ============================================================================
 // Service instances
@@ -64,19 +49,17 @@ function mark(name) {
 const scanService = createScanService();
 const repairService = createRepairService();
 const profileService = createProfileService();
-const scheduleService = createScheduleService();
+const scheduleService = createScheduleService({
+  getUserDataDir: () => app.getPath('userData'),
+});
 const diskService = createDiskService();
 const startupService = createStartupService();
 const telemetryService = createTelemetryService();
+const batteryService = createBatteryService();
 
-// Give repair service access to Electron's shell for trashItem
+// Give repair service access to Electron's shell for trashItem and scan snapshots
 setRepairShell(shell);
-
-// Share scan snapshot access with repair service via scanService
-repairService.setSnapshots(
-  scanService,
-  scanService.getLatestScanId()
-);
+repairService.setScanService(scanService);
 
 // ============================================================================
 // Runtime state
@@ -85,15 +68,7 @@ repairService.setSnapshots(
 let isRunningAsAdmin = false;
 let activeOperation = 'idle'; // 'idle' | 'scanning' | 'repairing'
 let isQuitting = false;
-let profileOpBusy = false;
-let restoringBaseline = false;
-let busyProfileId = null;
-let lastKnownPowerName = null;
 let trayModuleRef = null;
-
-// ============================================================================
-// Busy-state helpers
-// ============================================================================
 
 function isBusy() {
   return activeOperation !== 'idle';
@@ -108,49 +83,9 @@ function clearBusy() {
 }
 
 // ============================================================================
-// runCommand helper (inline for end-process handler)
+// IPC payload validation helper
 // ============================================================================
 
-function runCommand(file, args, timeoutMs = 20000, extraEnv = null) {
-  return new Promise((resolve) => {
-    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
-    execFile(
-      file,
-      args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env },
-      (error, stdout, stderr) => {
-        resolve({
-          ok: !error,
-          stdout: (stdout || '').trim(),
-          stderr: (stderr || '').trim(),
-          error: error ? error.message : null,
-        });
-      }
-    );
-  });
-}
-
-// ============================================================================
-// IPC payload validation (Phase 3)
-// ============================================================================
-
-const {
-  applyRepairSchema,
-  setScheduleSchema,
-  endProcessSchema,
-  toggleStartupAppSchema,
-  applyOptimizationProfileSchema,
-  cleanDiskTargetSchema,
-  trashFileSchema,
-} = require('./services/validation/schemas.js');
-
-/**
- * Validate an IPC payload against a zod schema before touching
- * PowerShell / fs / registry service logic.
- *
- * @returns {Object} { ok: true, data } on success, or
- *   { ok: false, error: 'invalid-payload', details: [{ path, message }, ...] } on failure.
- */
 function validatePayload(schema, payload) {
   const result = schema.safeParse(payload);
   if (!result.success) {
@@ -164,6 +99,94 @@ function validatePayload(schema, payload) {
     };
   }
   return { ok: true, data: result.data };
+}
+
+// ============================================================================
+// Profile & Tray Persistence (Atomic Writes + Safe Defaults)
+// ============================================================================
+
+function defaultProfileTrayState() {
+  return {
+    activeProfileId: null,
+    customLevers: {},
+    baseline: null,
+    minimizeToTrayOnClose: true,
+    hasShownTrayHint: false,
+  };
+}
+
+const profileDeps = {
+  loadProfileTrayState: () => {
+    const defaults = defaultProfileTrayState();
+    try {
+      const file = path.join(app.getPath('userData'), 'profile-tray-state.json');
+      if (!fs.existsSync(file)) return defaults;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object') return defaults;
+      return {
+        ...defaults,
+        ...parsed,
+        minimizeToTrayOnClose:
+          typeof parsed.minimizeToTrayOnClose === 'boolean'
+            ? parsed.minimizeToTrayOnClose
+            : true,
+      };
+    } catch {
+      return defaults;
+    }
+  },
+  saveProfileTrayState: (nextState) => {
+    const file = path.join(app.getPath('userData'), 'profile-tray-state.json');
+    const tmpFile = `${file}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmpFile, JSON.stringify(nextState, null, 2), 'utf8');
+      fs.renameSync(tmpFile, file);
+      return { ok: true };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup failure
+      }
+      return { ok: false, error: err instanceof Error ? err.message : 'Write failed' };
+    }
+  },
+  notifyRenderer: (channel, payload) => {
+    const win = getMainWindow();
+    if (win && !win.isDestroyed() && win.webContents) {
+      try {
+        win.webContents.send(channel, payload);
+      } catch {
+        // Ignore renderer teardown races
+      }
+    }
+  },
+  showTrayNotification: (title, body) => {
+    if (trayModuleRef && typeof trayModuleRef.showTrayNotification === 'function') {
+      trayModuleRef.showTrayNotification(title, body);
+      return;
+    }
+    if (Notification.isSupported()) {
+      const note = new Notification({ title, body, silent: true });
+      note.show();
+    }
+  },
+  rebuildTrayMenu: () => {
+    if (trayModuleRef) trayModuleRef.rebuildTrayMenu();
+  },
+};
+
+function handleWindowClose(event) {
+  const persisted = profileDeps.loadProfileTrayState();
+  if (
+    shouldHideWindowOnClose(persisted.minimizeToTrayOnClose, isQuitting) &&
+    trayModuleRef &&
+    trayModuleRef.hasActiveTray()
+  ) {
+    event.preventDefault();
+    trayModuleRef.hideWindowToTray();
+  }
 }
 
 // ============================================================================
@@ -213,7 +236,12 @@ ipcMain.handle('corepulse:relaunch-as-admin', async () => {
     setTimeout(() => app.quit(), 150);
     return { ok: true, error: null };
   }
-  const errMsg = res.stdout?.startsWith('ERR:') ? res.stdout.slice(4) : res.stderr || res.error || 'Elevation was declined or cancelled.';
+
+  // Re-acquire single-instance lock if elevation was declined or failed
+  app.requestSingleInstanceLock();
+  const errMsg = res.stdout?.startsWith('ERR:')
+    ? res.stdout.slice(4)
+    : res.stderr || res.error || 'Elevation was declined or cancelled.';
   return { ok: false, error: errMsg };
 });
 
@@ -226,9 +254,10 @@ ipcMain.handle('corepulse:scan-system', async () => {
     return {
       ok: false,
       busy: true,
-      error: activeOperation === 'repairing'
-        ? 'Cannot start a scan while a repair is currently running.'
-        : 'A diagnostic scan is already in progress.',
+      error:
+        activeOperation === 'repairing'
+          ? 'Cannot start a scan while a repair is currently running.'
+          : 'A diagnostic scan is already in progress.',
     };
   }
 
@@ -260,7 +289,6 @@ ipcMain.handle('corepulse:cancel-scan', async (_event, scanId) => {
 // ============================================================================
 
 ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
-  // Normalize legacy array-shaped payloads, then validate at the boundary.
   const normalized = Array.isArray(payload) ? { findingIds: payload } : payload;
   const validation = validatePayload(applyRepairSchema, normalized);
   if (!validation.ok) {
@@ -272,11 +300,17 @@ ipcMain.handle('corepulse:apply-repair', async (_event, payload) => {
     return {
       ok: false,
       busy: true,
-      error: activeOperation === 'scanning'
-        ? 'Wait for the active scan to finish or cancel it before repairing.'
-        : 'A repair operation is already running.',
-      fixedIds: [], skippedIds: [], partialResults: {},
-      reclaimedMB: 0, removedFiles: 0, lockedFiles: 0, removedRunKeys: [],
+      error:
+        activeOperation === 'scanning'
+          ? 'Wait for the active scan to finish or cancel it before repairing.'
+          : 'A repair operation is already running.',
+      fixedIds: [],
+      skippedIds: [],
+      partialResults: {},
+      reclaimedMB: 0,
+      removedFiles: 0,
+      lockedFiles: 0,
+      removedRunKeys: [],
     };
   }
 
@@ -328,7 +362,6 @@ ipcMain.handle('corepulse:get-disk-info', async () => {
 });
 
 ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
-  // Preload sends a raw string; normalize to the { targetId } schema shape.
   const normalized = typeof targetId === 'string' ? { targetId } : targetId;
   const validation = validatePayload(cleanDiskTargetSchema, normalized);
   if (!validation.ok) {
@@ -337,17 +370,30 @@ ipcMain.handle('corepulse:clean-disk-target', async (_event, targetId) => {
 
   if (isBusy()) {
     return {
-      ok: false, partial: false,
+      ok: false,
+      partial: false,
       error: 'Another scan or repair operation is currently running.',
-      freedGB: 0, freedMB: 0, removedFiles: 0, skippedFiles: 0,
+      freedGB: 0,
+      freedMB: 0,
+      removedFiles: 0,
+      skippedFiles: 0,
     };
   }
   setBusy('repairing');
   try {
-    return diskService.cleanDiskTarget(validation.data.targetId);
+    return await diskService.cleanDiskTarget(validation.data.targetId);
   } finally {
     clearBusy();
   }
+});
+
+// ============================================================================
+// IPC: Battery Health (Windows WMI / CIM)
+// ============================================================================
+
+ipcMain.handle('corepulse:get-battery-health', async () => {
+  if (!IS_WIN) return null;
+  return batteryService.getBatteryHealth();
 });
 
 // ============================================================================
@@ -446,58 +492,16 @@ ipcMain.handle('corepulse:set-schedule', async (_event, schedule) => {
 // IPC: Profile Optimization & Baseline
 // ============================================================================
 
-const profileDeps = {
-  loadProfileTrayState: () => {
-    try {
-      const file = path.join(app.getPath('userData'), 'profile-tray-state.json');
-      if (!fs.existsSync(file)) return null;
-      return JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch { return null; }
-  },
-  saveProfileTrayState: (nextState) => {
-    try {
-      const file = path.join(app.getPath('userData'), 'profile-tray-state.json');
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmpFile = file + '.tmp';
-      fs.writeFileSync(tmpFile, JSON.stringify(nextState, null, 2), 'utf8');
-      fs.renameSync(tmpFile, file); // atomic on same volume
-      return { ok: true };
-    } catch (err) {
-      // Attempt cleanup of temp file
-      try {
-        const tmpFile = path.join(app.getPath('userData'), 'profile-tray-state.json.tmp');
-        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-      } catch {}
-      return { ok: false, error: err instanceof Error ? err.message : 'Write failed' };
-    }
-  },
-  notifyRenderer: (channel, payload) => {
-    const win = getMainWindow();
-    if (win && !win.isDestroyed() && win.webContents) {
-      try { win.webContents.send(channel, payload); } catch {}
-    }
-  },
-  showTrayNotification: (title, body) => {
-    if (Notification.isSupported()) {
-      const note = new Notification({ title, body, silent: true });
-      note.show();
-    }
-  },
-  rebuildTrayMenu: () => {
-    if (trayModuleRef) trayModuleRef.rebuildTrayMenu();
-  },
-};
-
 ipcMain.handle('corepulse:get-profile-workspace-state', async () => {
   const currentState = await profileService.inspectProfileSystemState();
   const persisted = profileDeps.loadProfileTrayState();
   return {
     ok: true,
     currentState,
-    activeProfileId: persisted?.activeProfileId || null,
-    customLevers: persisted?.customLevers || {},
-    baseline: persisted?.baseline || null,
-    trayPrefs: { minimizeToTrayOnClose: persisted?.minimizeToTrayOnClose ?? true },
+    activeProfileId: persisted.activeProfileId || null,
+    customLevers: persisted.customLevers || {},
+    baseline: persisted.baseline || null,
+    trayPrefs: { minimizeToTrayOnClose: persisted.minimizeToTrayOnClose },
   };
 });
 
@@ -519,15 +523,18 @@ ipcMain.handle('corepulse:save-profile-levers', async (_event, payload) => {
   if (!isValidProfileId(profileId)) {
     return { ok: false, error: 'Unknown profile ID.' };
   }
-  const persisted = profileDeps.loadProfileTrayState() || {};
-  const nextLevers = payload?.levers || null;
-  const nextCustomLevers = { ...(persisted.customLevers || {}), [profileId]: nextLevers };
-  const saveResult = profileDeps.saveProfileTrayState({ ...persisted, customLevers: nextCustomLevers });
+  const persisted = profileDeps.loadProfileTrayState();
+  const sanitized = sanitizeProfileLevers(profileId, payload?.levers);
+  const nextCustomLevers = { ...(persisted.customLevers || {}), [profileId]: sanitized };
+  const saveResult = profileDeps.saveProfileTrayState({
+    ...persisted,
+    customLevers: nextCustomLevers,
+  });
   if (!saveResult.ok) {
     return { ok: false, error: saveResult.error || 'Failed to persist profile levers.' };
   }
   if (trayModuleRef) trayModuleRef.rebuildTrayMenu();
-  return { ok: true, profileId, levers: nextLevers, customLevers: nextCustomLevers };
+  return { ok: true, profileId, levers: sanitized, customLevers: nextCustomLevers };
 });
 
 ipcMain.handle('corepulse:reset-profile-levers', async (_event, payload) => {
@@ -535,10 +542,13 @@ ipcMain.handle('corepulse:reset-profile-levers', async (_event, payload) => {
   if (!isValidProfileId(profileId)) {
     return { ok: false, error: 'Unknown profile ID.' };
   }
-  const defaults = profileService.getDefaultProfileLevers()[profileId];
-  const persisted = profileDeps.loadProfileTrayState() || {};
+  const defaults = profileService.getDefaultProfileLevers(profileId);
+  const persisted = profileDeps.loadProfileTrayState();
   const nextCustomLevers = { ...(persisted.customLevers || {}), [profileId]: defaults };
-  const saveResult = profileDeps.saveProfileTrayState({ ...persisted, customLevers: nextCustomLevers });
+  const saveResult = profileDeps.saveProfileTrayState({
+    ...persisted,
+    customLevers: nextCustomLevers,
+  });
   if (!saveResult.ok) {
     return { ok: false, error: saveResult.error || 'Failed to persist profile levers.' };
   }
@@ -547,10 +557,9 @@ ipcMain.handle('corepulse:reset-profile-levers', async (_event, payload) => {
 });
 
 ipcMain.handle('corepulse:set-tray-prefs', async (_event, payload) => {
-  const minimizeToTrayOnClose = typeof payload?.minimizeToTrayOnClose === 'boolean'
-    ? payload.minimizeToTrayOnClose
-    : true;
-  const persisted = profileDeps.loadProfileTrayState() || {};
+  const minimizeToTrayOnClose =
+    typeof payload?.minimizeToTrayOnClose === 'boolean' ? payload.minimizeToTrayOnClose : true;
+  const persisted = profileDeps.loadProfileTrayState();
   const saveResult = profileDeps.saveProfileTrayState({ ...persisted, minimizeToTrayOnClose });
   if (!saveResult.ok) {
     return { ok: false, error: saveResult.error || 'Failed to persist tray preferences.' };
@@ -561,6 +570,7 @@ ipcMain.handle('corepulse:set-tray-prefs', async (_event, payload) => {
 
 ipcMain.handle('corepulse:minimize-to-tray', async () => {
   if (trayModuleRef) {
+    trayModuleRef.ensureSystemTray();
     trayModuleRef.hideWindowToTray();
   }
   return { ok: true };
@@ -579,7 +589,6 @@ ipcMain.handle('corepulse:scan-large-files', async (_event, minSizeMB = 50) => {
 });
 
 ipcMain.handle('corepulse:trash-file', async (_event, filePath) => {
-  // Preload sends a raw string; normalize to the { filePath } schema shape.
   const normalized = typeof filePath === 'string' ? { filePath } : filePath;
   const validation = validatePayload(trashFileSchema, normalized);
   if (!validation.ok) {
@@ -596,7 +605,7 @@ ipcMain.handle('corepulse:show-in-folder', async (_event, filePath) => {
 // IPC: Legacy power-profile handlers
 // ============================================================================
 
-registerPowerProfileIPC(ipcMain);
+registerPowerProfileIPC(ipcMain, profileService, profileDeps);
 
 // ============================================================================
 // App Lifecycle
@@ -622,8 +631,6 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(async () => {
-  mark('appReady');
-
   if (isScheduledScanRun) {
     if (IS_WIN) {
       const res = await runPowerShell(
@@ -640,59 +647,74 @@ app.whenReady().then(async () => {
     return;
   }
 
-  createWindow();
-  mark('windowCreated');
+  createWindow({ onClose: handleWindowClose });
 
-  // Initialize tray (deferred off critical path via setImmediate)
   const tray = initTray({
     mainWindow: getMainWindow,
     showMainWindow,
     state: {
-      get appTray() { return trayModuleRef ? trayModuleRef.appTray : null; },
-      get isQuitting() { return isQuitting; },
-      get profileOpBusy() { return profileOpBusy; },
-      get busyProfileId() { return busyProfileId; },
-      get restoringBaseline() { return restoringBaseline; },
-      get lastKnownPowerName() { return lastKnownPowerName; },
-      get isRunningAsAdmin() { return isRunningAsAdmin; },
+      get isQuitting() {
+        return isQuitting;
+      },
+      get profileOpBusy() {
+        return profileService.isBusy();
+      },
+      get busyProfileId() {
+        return profileService.getBusyProfileId();
+      },
+      get restoringBaseline() {
+        return profileService.isRestoringBaseline();
+      },
+      get lastKnownPowerName() {
+        return profileService.getLastKnownPowerName();
+      },
+      get isRunningAsAdmin() {
+        return isRunningAsAdmin;
+      },
     },
     actions: {
-      executeOptimizationProfile: (id, levers, source) => profileService.applyOptimizationProfile(id, levers, source, profileDeps),
-      executeRestoreProfileBaseline: (source) => profileService.restoreProfileBaseline(source, profileDeps),
+      executeOptimizationProfile: (id, levers, source) =>
+        profileService.applyOptimizationProfile(id, levers, source, profileDeps),
+      executeRestoreProfileBaseline: (source) =>
+        profileService.restoreProfileBaseline(source, profileDeps),
       executeQuickFlushDns: (source) => profileService.flushDns(source),
       loadProfileTrayState: profileDeps.loadProfileTrayState,
       saveProfileTrayState: profileDeps.saveProfileTrayState,
       notifyRenderer: profileDeps.notifyRenderer,
-      rebuildTrayMenuRef: () => {},
+      requestQuit: () => {
+        isQuitting = true;
+        app.quit();
+      },
     },
   });
   trayModuleRef = tray;
 
   setImmediate(() => {
     tray.ensureSystemTray();
-    mark('trayCreated');
   });
 
   if (IS_WIN) {
     runPowerShell(
       `([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`,
       8000
-    ).then((res) => {
-      isRunningAsAdmin = res.ok && res.stdout.trim().toLowerCase() === 'true';
-      mark('adminChecked');
-    }).catch(() => {
-      isRunningAsAdmin = false;
-      mark('adminChecked');
-    });
-    profileService.inspectProfileSystemState().then(() => {
-      mark('profileInspected');
-      if (trayModuleRef) trayModuleRef.rebuildTrayMenu();
-    }).catch(() => null);
+    )
+      .then((res) => {
+        isRunningAsAdmin = res.ok && res.stdout.trim().toLowerCase() === 'true';
+      })
+      .catch(() => {
+        isRunningAsAdmin = false;
+      });
+    profileService
+      .inspectProfileSystemState()
+      .then(() => {
+        if (trayModuleRef) trayModuleRef.rebuildTrayMenu();
+      })
+      .catch(() => null);
   }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      createWindow({ onClose: handleWindowClose });
     } else {
       showMainWindow();
     }
@@ -701,7 +723,11 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   const state = profileDeps.loadProfileTrayState();
-  if (shouldHideWindowOnClose(state?.minimizeToTrayOnClose, isQuitting) && trayModuleRef) {
+  if (
+    shouldHideWindowOnClose(state.minimizeToTrayOnClose, isQuitting) &&
+    trayModuleRef &&
+    trayModuleRef.hasActiveTray()
+  ) {
     return;
   }
   if (process.platform !== 'darwin') app.quit();
