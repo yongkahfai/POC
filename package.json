@@ -5,11 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite CorePulse --port=3000 --host=0.0.0.0",
-    "build": "npm --prefix CorePulse run build",
+    "build": "npm --prefix CorePulse run build && node -e \"const fs=require('node:fs');fs.rmSync('dist',{recursive:true,force:true});fs.cpSync('CorePulse/dist','dist',{recursive:true});\"",
     "lint": "npm --prefix CorePulse run lint",
     "test": "npm --prefix CorePulse run test",
-    "preview": "npm --prefix CorePulse run preview",
-    "clean": "npm --prefix CorePulse run clean",
+    "preview": "vite preview dist --port=3000 --host=0.0.0.0",
+    "clean": "npm --prefix CorePulse run clean && node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "electron": "npm --prefix CorePulse run electron",
     "build:exe": "npm --prefix CorePulse run build:exe",
     "build:msix": "npm --prefix CorePulse run build:msix"

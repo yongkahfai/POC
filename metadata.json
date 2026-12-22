@@ -1,0 +1,6 @@
+{
+  "name": "CorePulse Smart Performance",
+  "description": "Windows PC optimization, diagnostic scanning, automated scheduling, and Smart Utility suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

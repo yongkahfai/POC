@@ -148,14 +148,24 @@ export default function App() {
         {/* Explicit Sample Preview Mode Banner in Browser Preview */}
         {store.privilegeStatus === 'preview' && (
           <div className="border-b border-[#F59E0B]/25 bg-[#201A10] px-4 py-2.5 sm:px-8">
-            <div className="mx-auto flex max-w-[1160px] items-center gap-2.5 text-xs text-[#FDE68A]">
-              <Info className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
-              <span>
-                <strong>Sample Preview Mode (Browser):</strong> Metrics, charts,
-                findings, and cleanup actions shown here are sample data only and
-                do not read or modify files on your computer. Run the Windows
-                desktop app as Administrator for full local diagnostics.
-              </span>
+            <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3 text-xs text-[#FDE68A]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Info className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+                <span>
+                  <strong>Sample Preview Mode (Browser):</strong> Data shown here is
+                  sample only and does not touch your PC. To test real Windows
+                  diagnostics, compile the installer or portable{' '}
+                  <span className="font-mono">.exe</span> via{' '}
+                  <span className="font-mono">cd CorePulse &amp;&amp; npm run build:exe</span>.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => store.setActiveSection('help')}
+                className="cursor-pointer rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/15 px-3 py-1.5 text-xs font-semibold text-[#FEF3C7] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F59E0B]/25"
+              >
+                Tester Build Guide
+              </button>
             </div>
           </div>
         )}

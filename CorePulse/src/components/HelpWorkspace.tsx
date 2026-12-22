@@ -4,14 +4,17 @@ import {
   ArrowRight,
   ArrowDownToLine,
   BatteryCharging,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   HardDrive,
   RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Terminal,
   X,
 } from 'lucide-react';
 import { WorkspaceSection } from '../types/performance';
@@ -408,8 +411,30 @@ const HELP_TOPICS: HelpGuideTopic[] = [
   },
 ];
 
+const TESTER_BUILD_COMMANDS = [
+  {
+    id: 'cd-install',
+    label: '1. Open CorePulse folder & install dependencies',
+    command: 'cd CorePulse\nnpm install',
+    note: 'Run in PowerShell on Windows 10/11 (x64) with Node.js LTS installed.',
+  },
+  {
+    id: 'build-exe',
+    label: '2. Compile Windows Installer (NSIS) & Portable .EXE',
+    command: 'npm run build:exe',
+    note: 'Generates icons, builds the React bundle, and packages both executables into CorePulse\\release\\ (requests Administrator on launch).',
+  },
+  {
+    id: 'build-msix',
+    label: 'Optional — Compile Microsoft Store Package (.appx)',
+    command: 'npm run build:msix',
+    note: 'Outputs an asInvoker .appx package in CorePulse\\release\\ for Store testing or Partner Center upload.',
+  },
+];
+
 export function HelpWorkspace({ onSelectSection }: HelpWorkspaceProps) {
   const [query, setQuery] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     for (const topic of HELP_TOPICS) {
@@ -417,6 +442,18 @@ export function HelpWorkspace({ onSelectSection }: HelpWorkspaceProps) {
     }
     return initial;
   });
+
+  const handleCopyCommand = async (id: string, command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedId(id);
+      window.setTimeout(() => {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard API unavailable in restricted iframe contexts
+    }
+  };
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -466,6 +503,73 @@ export function HelpWorkspace({ onSelectSection }: HelpWorkspaceProps) {
 
   return (
     <div className="space-y-5">
+      {/* Note to Testers: Compiling the Windows Installer & EXE */}
+      <section
+        id="help-topic-tester-build"
+        className="scroll-mt-24 rounded-xl border border-[#38BDF8]/30 bg-[#141923] overflow-hidden"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] px-5 py-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]">
+              <Terminal className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-sm font-semibold text-white">
+                Note for Testers: How to Compile the Windows Installer &amp; .EXE
+              </h2>
+              <p className="mt-0.5 text-xs leading-relaxed text-[#9CA7B8]">
+                This published web link runs in <strong className="text-[#FDE68A]">Sample Preview Mode</strong>. To test real Windows scans, activity profiles, System Tray controls, and scheduled tasks, compile the desktop executables on a Windows 10/11 PC using the steps below.
+              </p>
+            </div>
+          </div>
+          <span className="font-mono text-[11px] text-[#7DD3FC] whitespace-nowrap shrink-0">
+            Windows 10/11 x64 · Node.js LTS
+          </span>
+        </div>
+
+        <div className="divide-y divide-white/[0.06] px-5">
+          {TESTER_BUILD_COMMANDS.map((item) => (
+            <div key={item.id} className="py-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-white">{item.label}</div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyCommand(item.id, item.command)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08] hover:text-white"
+                >
+                  {copiedId === item.id ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#34D399]" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      Copy
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-white/[0.07] bg-[#0E1117] px-3.5 py-2.5 font-mono text-xs text-[#E2E8F0]">
+                {item.command}
+              </pre>
+              <p className="text-[11px] text-[#8B95A5]">{item.note}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="border-t border-white/[0.07] bg-[#11141B] px-5 py-3 text-[11px] leading-relaxed text-[#94A3B8] space-y-1">
+          <div>
+            <strong className="text-[#CBD5E1]">Output files in CorePulse\release\:</strong>{' '}
+            <span className="font-mono text-[#CBD5E1]">CorePulse Smart Performance Setup 1.0.0.exe</span> (NSIS installer with Desktop &amp; Start Menu shortcuts) and{' '}
+            <span className="font-mono text-[#CBD5E1]">CorePulse-Smart-Performance-Portable.exe</span> (single portable executable, no install required).
+          </div>
+          <div>
+            <strong className="text-[#CBD5E1]">Tester tips:</strong> Run <span className="font-mono text-[#CBD5E1]">npm test</span> in <span className="font-mono text-[#CBD5E1]">CorePulse\</span> to run the unit test suite. Local builds are unsigned, so Windows SmartScreen may show an &ldquo;Unknown publisher&rdquo; prompt—choose <em>More info → Run anyway</em> only for builds you compiled yourself.
+          </div>
+        </div>
+      </section>
+
       {/* Search & Quick Section Directory */}
       <section className="rounded-xl border border-white/[0.08] bg-[#161920] divide-y divide-white/[0.07]">
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
