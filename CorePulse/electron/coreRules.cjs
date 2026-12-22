@@ -292,10 +292,13 @@ function evaluateRepairOutcome(kind, metrics = {}) {
     case 'invalid-run-keys': {
       const targetCount = Number(metrics.targetCount || 0);
       const verifiedAbsentCount = Number(metrics.verifiedAbsentCount || 0);
-      const fixed = targetCount > 0 && verifiedAbsentCount === targetCount;
+      const readFailures = Number(metrics.readFailures || 0);
+      const fixed =
+        targetCount > 0 && verifiedAbsentCount === targetCount && readFailures === 0;
+      const partial = !fixed && (verifiedAbsentCount > 0 || readFailures > 0);
       return {
         fixed,
-        partial: !fixed && verifiedAbsentCount > 0,
+        partial,
         reason: fixed
           ? 'keys-removed-and-verified'
           : targetCount === 0
@@ -1223,24 +1226,47 @@ function parsePowercfgTimeoutOutput(stdout) {
 }
 
 /**
- * Parse `reg query <key> /v <valueName>` output into a lossless HKCU DWORD snapshot.
+ * Parse `reg query <key> /v <valueName>` output into a tri-state DWORD snapshot.
+ *
+ * Tri-state:
+ *  - { exists: true, value: <number> }  value present; full DWORD preserved (not normalized to 0/1)
+ *  - { exists: false, value: null }     value/key confirmed absent ("unable to find")
+ *  - { exists: null, value: null, error } unreadable (access denied, wrong type, unparseable)
+ *
+ * Absent vs unreadable matters for baseline restore: a confirmed-absent value may be
+ * deleted to restore the pre-profile state; an unreadable value must never be deleted
+ * because we cannot prove it did not exist before.
  */
 function parseRegDwordOutput(stdout, valueName) {
   const text = String(stdout || '');
+  const trimmed = text.trim();
   const escaped = String(valueName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // Access denied / unreadable -> unknown, never fabricate absence
+  if (/Access is denied/i.test(trimmed)) {
+    return { exists: null, value: null, error: 'registry access denied' };
+  }
+
+  // Value or key confirmed absent
+  if (/ERROR:|unable to find|The system was unable to find/i.test(trimmed)) {
+    return { exists: false, value: null };
+  }
+
   const pattern = new RegExp(`${escaped}\\s+REG_DWORD\\s+0x([0-9a-f]+)`, 'i');
   const match = pattern.exec(text);
-  if (!match) {
-    return { exists: false, value: null };
+  if (match) {
+    const parsed = Number.parseInt(match[1], 16);
+    if (Number.isFinite(parsed)) {
+      return { exists: true, value: parsed };
+    }
   }
-  const parsed = Number.parseInt(match[1], 16);
-  if (!Number.isFinite(parsed)) {
-    return { exists: false, value: null };
+
+  // Value name present but not a DWORD (wrong type), or present but unparseable
+  if (new RegExp(escaped, 'i').test(text)) {
+    return { exists: null, value: null, error: 'registry value is not a DWORD or could not be parsed' };
   }
-  return {
-    exists: true,
-    value: parsed === 0 ? 0 : 1,
-  };
+
+  return { exists: null, value: null, error: 'registry query output could not be parsed' };
 }
 
 /**
@@ -1337,7 +1363,7 @@ function planBaselineRestoreSteps(baseline) {
     if (!snap || typeof snap !== 'object' || typeof snap.exists !== 'boolean') {
       continue;
     }
-    if (snap.exists && (snap.value === 0 || snap.value === 1)) {
+    if (snap.exists === true && typeof snap.value === 'number' && Number.isFinite(snap.value)) {
       ops.push({
         kind: 'reg-dword-set',
         lever: field.lever,
@@ -1346,7 +1372,7 @@ function planBaselineRestoreSteps(baseline) {
         valueName: field.valueName,
         value: snap.value,
       });
-    } else if (!snap.exists) {
+    } else if (snap.exists === false) {
       ops.push({
         kind: 'reg-dword-delete',
         lever: field.lever,
@@ -1355,6 +1381,7 @@ function planBaselineRestoreSteps(baseline) {
         valueName: field.valueName,
       });
     }
+    // exists === null -> unknown/unreadable; never fabricate a restore op for it
   }
 
   return ops;

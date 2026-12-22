@@ -98,8 +98,8 @@ function formatMinutesShort(minutes: number | null | undefined): string {
   return minutes === 0 ? 'Never' : `${minutes}m`;
 }
 
-function formatRegSnap(snap: { exists: boolean; value: 0 | 1 | null } | undefined): string {
-  if (!snap || !snap.exists) return 'Default';
+function formatRegSnap(snap: { exists: boolean | null; value: number | null } | undefined): string {
+  if (!snap || snap.exists !== true || snap.value === null) return 'Default';
   return snap.value === 1 ? 'On' : 'Off';
 }
 

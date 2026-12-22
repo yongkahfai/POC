@@ -281,6 +281,11 @@ export function ResultsOverviewTab({
                                     Partially cleaned ({finding.partialSummary.removed.toLocaleString()} removed · {finding.partialSummary.skipped.toLocaleString()} locked/skipped)
                                   </div>
                                 )}
+                                {finding.truncated && !finding.resolved && (
+                                  <div className="mt-1 font-mono text-[11px] text-[#F59E0B]">
+                                    Shortcut results are capped — run another scan after cleaning to confirm every shortcut is resolved.
+                                  </div>
+                                )}
                                 <div className="mt-1 font-mono text-[11px] text-[#64748B] truncate">
                                   {finding.location}
                                 </div>

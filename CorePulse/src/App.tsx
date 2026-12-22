@@ -14,7 +14,7 @@ import { ProfilesWorkspace } from './components/ProfilesWorkspace';
 import { SidebarNav } from './components/SidebarNav';
 import { StartupUndoWorkspace } from './components/StartupUndoWorkspace';
 import { StorageWorkspace } from './components/StorageWorkspace';
-import { usePerformanceStore } from './hooks/usePerformanceStore';
+import { useAppStore } from './hooks/useAppStore';
 import { WorkspaceSection } from './types/performance';
 
 const SECTION_TITLE: Record<WorkspaceSection, { title: string; subtitle: string }> = {
@@ -49,7 +49,7 @@ const SECTION_TITLE: Record<WorkspaceSection, { title: string; subtitle: string 
 };
 
 export default function App() {
-  const store = usePerformanceStore();
+  const store = useAppStore();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);

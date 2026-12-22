@@ -364,6 +364,11 @@ export function OverviewWorkspace({
               ? `${proofMetrics.filesRemoved.toLocaleString()} deleted files counted`
               : 'Only confirmed deletions counted'}
           </div>
+          {proofMetrics.filesMovedToRecycleMB > 0 && (
+            <div className="mt-1 text-[11px] text-[#FBBF24]">
+              {formatStorageMB(proofMetrics.filesMovedToRecycleMB)} moved to Recycle Bin (recoverable)
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-white/[0.08] bg-[#161920] p-4">

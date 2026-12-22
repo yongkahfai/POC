@@ -26,6 +26,7 @@ export interface DiagnosticFinding {
   selected: boolean;
   resolved: boolean;
   capHit?: boolean;
+  truncated?: boolean;
   partialSummary?: {
     removed: number;
     skipped: number;
@@ -157,8 +158,8 @@ export interface OptimizationLevers {
 }
 
 export interface RegDwordSnapshot {
-  exists: boolean;
-  value: 0 | 1 | null;
+  exists: boolean | null; // true = present, false = confirmed absent, null = unknown/unreadable
+  value: number | null;   // full DWORD when present, null otherwise
 }
 
 export interface ProfileSystemState {
@@ -253,6 +254,7 @@ export interface ProofMetrics {
   afterIssues: number | null;
   reclaimedMB: number;
   filesRemoved: number;
+  filesMovedToRecycleMB: number;
   startupDisabledCount: number;
   startupSavedSec: number | null;
 }

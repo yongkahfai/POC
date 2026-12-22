@@ -20,6 +20,13 @@ win:
       arch:
         - x64
   requestedExecutionLevel: requireAdministrator
+# Code-signing placeholder (uncomment and populate to enable Windows code signing):
+# win:
+#   certificate: ./build/certificate.pfx
+#   certificatePassword: ${{ env.CSC_LINK_PASSWORD }}
+#   # Signing the EXE installer helps avoid SmartScreen warnings on standalone builds.
+#   # Provide a valid code-signing certificate and set CSC_LINK_PASSWORD in your CI env.
+
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
