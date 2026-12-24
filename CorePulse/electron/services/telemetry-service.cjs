@@ -49,7 +49,18 @@ function createTelemetryService() {
 
           $procs = @()
           try {
-            $procs = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 Name,Id,@{Name="MemMB";Expression={[math]::Round($_.WorkingSet64/1MB)}},@{Name="CpuSec";Expression={if ($null -ne $_.CPU) { [math]::Round([double]$_.CPU, 3) } else { $null }}})
+            $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
+            $byMem = @($allProcs | Sort-Object WorkingSet64 -Descending | Select-Object -First 15)
+            $byCpu = @($allProcs | Where-Object { $null -ne $_.CPU } | Sort-Object CPU -Descending | Select-Object -First 15)
+            $seen = @{}
+            $merged = @()
+            foreach ($p in ($byMem + $byCpu)) {
+              if (-not $seen.ContainsKey($p.Id)) {
+                $seen[$p.Id] = $true
+                $merged += $p
+              }
+            }
+            $procs = @($merged | Select-Object -First 24 Name,Id,@{Name="MemMB";Expression={[math]::Round($_.WorkingSet64/1MB)}},@{Name="CpuSec";Expression={if ($null -ne $_.CPU) { [math]::Round([double]$_.CPU, 3) } else { $null }}})
           } catch {}
 
           @{
@@ -77,7 +88,7 @@ function createTelemetryService() {
                 : 0;
 
             const nextByPid = new Map();
-            topProcesses = rawList.slice(0, 8).map((p) => {
+            const mapped = rawList.map((p) => {
               const pid = Number(p.Id);
               const name = String(p.Name || 'Unknown');
               const cpuSec = typeof p.CpuSec === 'number' ? p.CpuSec : null;
@@ -99,6 +110,9 @@ function createTelemetryService() {
                 protected: isProtectedProcess(name, pid),
               };
             });
+
+            mapped.sort((a, b) => b.MemMB - a.MemMB || (b.CpuPercent ?? -1) - (a.CpuPercent ?? -1));
+            topProcesses = mapped.slice(0, 20);
 
             lastProcessCpuSample = {
               timestampMs: sampleNowMs,

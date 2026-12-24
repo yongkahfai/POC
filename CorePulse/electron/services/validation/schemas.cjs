@@ -27,10 +27,11 @@ const setScheduleSchema = z.object({
   pluggedInOnly: z.boolean().optional(),
 });
 
-// { pid: number, name: string }
+// { pid: number, name: string, force?: boolean }
 const endProcessSchema = z.object({
   pid: z.number().int().positive(),
   name: z.string().min(1),
+  force: z.boolean().optional(),
 });
 
 // { name: string, enable: boolean }

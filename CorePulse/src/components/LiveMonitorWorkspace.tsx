@@ -1,5 +1,7 @@
+import { useMemo, useState } from 'react';
 import {
   Activity,
+  ArrowDownUp,
   Cpu,
   HardDrive,
   MemoryStick,
@@ -9,6 +11,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ActiveProcess, TelemetryPoint } from '../types/performance';
+
+type ProcessSortKey = 'memory' | 'cpu' | 'name';
 
 interface LiveMonitorWorkspaceProps {
   telemetry: TelemetryPoint[];
@@ -80,6 +84,29 @@ export function LiveMonitorWorkspace({
   onEndProcess,
 }: LiveMonitorWorkspaceProps) {
   const latest = telemetry[telemetry.length - 1] ?? null;
+  const [sortBy, setSortBy] = useState<ProcessSortKey>('memory');
+
+  const sortedProcesses = useMemo(() => {
+    const list = [...processes];
+    if (sortBy === 'cpu') {
+      list.sort(
+        (a, b) =>
+          (b.cpuPercent ?? -1) - (a.cpuPercent ?? -1) ||
+          b.memoryMB - a.memoryMB ||
+          a.name.localeCompare(b.name)
+      );
+    } else if (sortBy === 'name') {
+      list.sort((a, b) => a.name.localeCompare(b.name) || b.memoryMB - a.memoryMB);
+    } else {
+      list.sort(
+        (a, b) =>
+          b.memoryMB - a.memoryMB ||
+          (b.cpuPercent ?? -1) - (a.cpuPercent ?? -1) ||
+          a.name.localeCompare(b.name)
+      );
+    }
+    return list;
+  }, [processes, sortBy]);
 
   const usedMemGB =
     latest && hardwareSpec.totalMemGB > 0
@@ -178,6 +205,9 @@ export function LiveMonitorWorkspace({
                 '—'
               )}
             </div>
+            <div className="text-[11px] text-[#788395]">
+              System-wide · All physical drives
+            </div>
             <Sparkline
               values={telemetry.map((p) => p.diskMBs)}
               max={Math.max(40, ...telemetry.map((p) => p.diskMBs))}
@@ -200,6 +230,9 @@ export function LiveMonitorWorkspace({
                 '—'
               )}
             </div>
+            <div className="text-[11px] text-[#788395]">
+              System-wide · All network adapters
+            </div>
             <Sparkline
               values={telemetry.map((p) => p.networkMbps)}
               max={Math.max(50, ...telemetry.map((p) => p.networkMbps))}
@@ -209,26 +242,62 @@ export function LiveMonitorWorkspace({
         </div>
       </section>
 
-      {/* Active Processes Table (Fix 2: Real per-PID CPU delta or '—', no fake disk I/O, confirmed single-PID kill) */}
+      {/* Active Processes Table (Real per-PID CPU delta or '—', graceful-first confirmed single-PID kill) */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#161920] p-6">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h3 className="font-display text-base font-semibold text-white">
-              Top Memory Processes
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-display text-base font-semibold text-white">
+                Active Processes
+              </h3>
+              {sortedProcesses.length > 0 && (
+                <span className="rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                  {sortedProcesses.length}
+                </span>
+              )}
+            </div>
             <p className="mt-0.5 text-xs text-[#8B95A5]">
-              Protected Windows kernel, shell, and security processes cannot be
-              terminated. Ending a task requires confirmation and terminates
-              only that single PID.
+              Top memory &amp; CPU processes. Protected Windows components cannot
+              be ended; confirmed tasks try a graceful close first before
+              force-closing only that single PID.
             </p>
           </div>
-          <span className="font-mono text-xs text-[#788395] tabular-nums">
-            {latest ? `Updated ${latest.time}` : 'Waiting for first sample...'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#12151C] p-1 text-[11px]"
+              role="group"
+              aria-label="Sort processes"
+            >
+              <ArrowDownUp className="ml-1.5 h-3 w-3 text-[#64748B]" aria-hidden="true" />
+              {(
+                [
+                  { key: 'memory', label: 'Memory' },
+                  { key: 'cpu', label: 'CPU' },
+                  { key: 'name', label: 'Name' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setSortBy(opt.key)}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    sortBy === opt.key
+                      ? 'bg-[#38BDF8]/15 text-[#7DD3FC]'
+                      : 'text-[#8B95A5] hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-xs text-[#788395] tabular-nums">
+              {latest ? `Updated ${latest.time}` : 'Waiting for first sample...'}
+            </span>
+          </div>
         </div>
 
         <div className="mt-4 overflow-x-auto rounded-xl border border-white/[0.08] bg-[#12151C]">
-          {processes.length === 0 ? (
+          {sortedProcesses.length === 0 ? (
             <div className="px-6 py-10 text-center text-xs text-[#8B95A5]">
               Waiting for live Windows process telemetry...
             </div>
@@ -245,7 +314,7 @@ export function LiveMonitorWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.06]">
-                {processes.map((proc) => (
+                {sortedProcesses.map((proc) => (
                   <tr
                     key={proc.id}
                     className="transition-colors hover:bg-white/[0.02]"

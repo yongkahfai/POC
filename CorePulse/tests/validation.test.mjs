@@ -161,6 +161,10 @@ test('endProcessSchema accepts valid payloads', () => {
   assert.equal(ok.ok, true);
   assert.equal(ok.data.pid, 1234);
   assert.equal(ok.data.name, 'notepad.exe');
+
+  const withForce = validatePayload(endProcessSchema, { pid: 1234, name: 'notepad.exe', force: true });
+  assert.equal(withForce.ok, true);
+  assert.equal(withForce.data.force, true);
 });
 
 test('endProcessSchema rejects invalid payloads', () => {
@@ -185,6 +189,9 @@ test('endProcessSchema rejects invalid payloads', () => {
 
   const missingName = validatePayload(endProcessSchema, { pid: 1234 });
   assert.equal(missingName.ok, false);
+
+  const badForce = validatePayload(endProcessSchema, { pid: 1234, name: 'notepad.exe', force: 'yes' });
+  assert.equal(badForce.ok, false);
 
   assert.equal(validatePayload(endProcessSchema, null).ok, false);
 });

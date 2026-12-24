@@ -19,7 +19,7 @@ const { createStartupService } = require('./services/startup-service.cjs');
 const { createTelemetryService } = require('./services/telemetry-service.cjs');
 const { createBatteryService } = require('./services/battery-service.cjs');
 const { registerPowerProfileIPC } = require('./services/power-service.cjs');
-const { runCommand, runPowerShell } = require('./services/run-command.cjs');
+const { runCommand, runPowerShell, sleep } = require('./services/run-command.cjs');
 
 const {
   applyRepairSchema,
@@ -413,7 +413,7 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
     return { ok: false, error: 'Process termination is only available on Windows.' };
   }
 
-  const { pid, name } = validation.data;
+  const { pid, name, force = false } = validation.data;
   const expectedName = normalizeProcessName(name);
 
   if (!Number.isInteger(pid) || pid <= 4) {
@@ -423,25 +423,33 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
     return { ok: false, error: 'Protected Windows system process cannot be terminated.' };
   }
 
-  const verifyRes = await runPowerShell(
-    `
-      try {
-        $p = Get-Process -Id ([int]$env:CP_PID) -ErrorAction Stop
-        @{ exists = $true; name = [string]$p.ProcessName } | ConvertTo-Json -Compress
-      } catch {
-        @{ exists = $false } | ConvertTo-Json -Compress
-      }
-    `,
-    6000,
-    { CP_PID: String(pid) }
-  );
+  const queryLiveProcess = async () => {
+    const verifyRes = await runPowerShell(
+      `
+        try {
+          $p = Get-Process -Id ([int]$env:CP_PID) -ErrorAction Stop
+          $ticks = $null
+          try { $ticks = [string]$p.StartTime.ToUniversalTime().Ticks } catch {}
+          @{ exists = $true; name = [string]$p.ProcessName; startTicks = $ticks } | ConvertTo-Json -Compress
+        } catch {
+          @{ exists = $false; name = ''; startTicks = $null } | ConvertTo-Json -Compress
+        }
+      `,
+      6000,
+      { CP_PID: String(pid) }
+    );
+    try {
+      return { ok: true, proc: JSON.parse(verifyRes.stdout || '{}') };
+    } catch {
+      return { ok: false, proc: null };
+    }
+  };
 
-  let liveProc = { exists: false, name: '' };
-  try {
-    liveProc = JSON.parse(verifyRes.stdout || '{}');
-  } catch {
+  const initialQuery = await queryLiveProcess();
+  if (!initialQuery.ok || !initialQuery.proc) {
     return { ok: false, error: 'Could not verify live process identity before termination.' };
   }
+  const liveProc = initialQuery.proc;
 
   if (!liveProc.exists) {
     return { ok: false, error: `Process PID ${pid} is no longer running.` };
@@ -458,9 +466,47 @@ ipcMain.handle('corepulse:end-process', async (_event, payload) => {
     };
   }
 
+  // Attempt graceful termination first unless forced explicitly
+  if (!force) {
+    await runCommand('taskkill.exe', ['/PID', String(pid)], 6000);
+    await sleep(800);
+
+    const recheckQuery = await queryLiveProcess();
+    if (!recheckQuery.ok || !recheckQuery.proc) {
+      return {
+        ok: false,
+        error: 'Could not re-verify live process identity after graceful close attempt.',
+      };
+    }
+
+    const afterProc = recheckQuery.proc;
+    if (!afterProc.exists) {
+      return { ok: true, graceful: true, error: null };
+    }
+
+    const afterName = normalizeProcessName(afterProc.name);
+    const startTimeChanged =
+      Boolean(liveProc.startTicks) &&
+      Boolean(afterProc.startTicks) &&
+      afterProc.startTicks !== liveProc.startTicks;
+
+    // Original process exited and Windows reassigned its PID to another process
+    if (afterName !== liveName || startTimeChanged) {
+      return { ok: true, graceful: true, error: null };
+    }
+
+    if (isProtectedProcess(afterName, pid)) {
+      return {
+        ok: false,
+        error: `Refused: "${afterProc.name}" (PID ${pid}) is a protected Windows process.`,
+      };
+    }
+  }
+
   const res = await runCommand('taskkill.exe', ['/PID', String(pid), '/F'], 10000);
   return {
     ok: res.ok,
+    graceful: false,
     error: res.ok ? null : res.stderr || res.error || 'Failed to terminate process.',
   };
 });

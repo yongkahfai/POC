@@ -1387,7 +1387,7 @@ export function useAppStore() {
         kind: 'end-process',
         title: `End process "${target.name}"?`,
         description:
-          'Any unsaved work in this application will be lost. CorePulse verifies the live process name immediately before terminating ONLY this single PID (child processes are not force-killed with /T).',
+          'CorePulse first requests a graceful close so the app can shut down cleanly, then re-verifies the live PID before force-closing ONLY this single PID if it does not respond (child processes are never killed with /T). Unsaved work may be lost.',
         details: [
           `Image Name: ${target.name}`,
           `Process ID (PID): ${target.pid ?? 'N/A'}`,
@@ -1405,6 +1405,7 @@ export function useAppStore() {
   const executeEndProcess = useCallback(
     async (processId: string, pid: number | undefined, name: string) => {
       const desktop = getDesktopBridge();
+      let gracefulClosed = false;
       if (desktop?.isDesktop) {
         if (!pid) {
           pushToast('Missing process ID.', 'warning');
@@ -1415,10 +1416,13 @@ export function useAppStore() {
           pushToast(res.error || `Could not terminate ${name} (PID ${pid}).`, 'warning');
           return;
         }
+        gracefulClosed = Boolean(res.graceful);
       }
       setProcessesRaw((prev) => prev.filter((p) => p.id !== processId));
       pushToast(
-        `Terminated ${name} (PID ${pid ?? '—'})${isDesktop ? '' : ' (sample preview)'}.`,
+        isDesktop
+          ? `${gracefulClosed ? 'Closed' : 'Force-closed'} ${name} (PID ${pid ?? '—'}).`
+          : `Terminated ${name} (PID ${pid ?? '—'}) (sample preview).`,
         'info'
       );
     },

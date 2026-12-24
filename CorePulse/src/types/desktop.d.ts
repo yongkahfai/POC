@@ -208,7 +208,8 @@ export interface CorePulseDesktopBridge {
   endProcess: (payload: {
     pid: number;
     name: string;
-  }) => Promise<{ ok: boolean; error?: string | null }>;
+    force?: boolean;
+  }) => Promise<{ ok: boolean; graceful?: boolean; error?: string | null }>;
   getSchedule: () => Promise<{
     ok: boolean;
     exists: boolean;
